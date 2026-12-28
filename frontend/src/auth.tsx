@@ -16,6 +16,7 @@ export type RoleName = 'admin' | 'operator' | 'viewer'
 export interface AuthConfigState {
   auth_enabled: boolean
   local_login_enabled: boolean
+  demo_enabled?: boolean
   sso_enabled: boolean
   authenticated?: boolean
   sso_apps: never[]
@@ -124,6 +125,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUserState] = useState<AuthUser | null>(null)
   const [loading, setLoading] = useState(true)
   const seqRef = useRef(0)
+  const userRef = useRef<AuthUser | null>(null)
+  const configRef = useRef<AuthConfigState | null>(null)
+  userRef.current = user
+  configRef.current = config
 
   const isLoginPage = location.pathname.replace(/\/$/, '') === '/login'
   const currentScope = scopeForPath(location.pathname)
@@ -139,7 +144,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const refresh = useCallback(async () => {
     const seq = ++seqRef.current
-    setLoading(true)
+    const alreadyAuthorized =
+      configRef.current != null &&
+      (!configRef.current.auth_enabled ||
+        (userRef.current != null && userCanAccessScope(userRef.current, currentScope)))
+    if (!alreadyAuthorized) {
+      setLoading(true)
+    }
     try {
       const qs = currentScope ? `?app=${currentScope}` : ''
       const cfgRes = await fetch('/api/auth/config' + qs)

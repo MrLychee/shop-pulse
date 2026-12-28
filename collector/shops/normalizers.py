@@ -77,6 +77,126 @@ def _read_tasks(output_dir: Path) -> tuple[dict[str, str], str]:
         return {}, ""
 
 
+def _mask_bank_text(raw: Any) -> str:
+    s = re.sub(r"\s+", " ", str(raw or "").strip())
+    if not s:
+        return ""
+    return re.sub(r"\d{10,}", lambda m: f"尾号{m.group(0)[-4:]}", s)[:120]
+
+
+def _read_task_notes(output_dir: Path) -> dict[str, list[str]]:
+    f = output_dir / "任务.json"
+    if not f.exists():
+        return {}
+    try:
+        tasks = json.loads(f.read_text(encoding="utf-8")).get("任务") or {}
+        return {
+            k: [str(x) for x in (v.get("说明") or [])]
+            for k, v in tasks.items()
+            if isinstance(v, dict)
+        }
+    except Exception:
+        return {}
+
+
+def _extract_funds(output_dir: Path) -> dict[str, Any] | None:
+    raw = _read_module(output_dir, "资金")
+    if not raw:
+        notes = _read_task_notes(output_dir).get("资金") or []
+        joined = " ".join(notes)
+        if any(k in joined for k in ("无资金中心权限", "无页面权限", "没有权限", "无权限")):
+            return {
+                "status": "no_permission",
+                "account_type": "",
+                "note": joined[:240],
+                "withdrawals": [],
+            }
+        return None
+
+    overview = raw.get("资金概况") if isinstance(raw.get("资金概况"), dict) else raw
+    status = str(overview.get("状态") or "ok").strip().lower()
+    if status not in ("ok", "no_permission", "unavailable", "error"):
+        status = "ok"
+    is_ok = status == "ok"
+
+    raw_wds = raw.get("提现记录") if isinstance(raw.get("提现记录"), list) else []
+    withdrawals: list[dict[str, Any]] = []
+    for item in raw_wds:
+        if not isinstance(item, dict):
+            continue
+        amt = _num(item.get("提现金额") or item.get("amount"))
+        if amt is None or amt < 0:
+            continue
+        req_at = str(item.get("提现请求时间") or item.get("创建时间") or item.get("requested_at") or "").strip()
+        ref_no = str(item.get("提现请求单号") or item.get("reference_no") or "").strip()
+        if not req_at and not ref_no:
+            continue
+        withdrawals.append(
+            {
+                "requested_at": req_at,
+                "completed_at": str(item.get("提现成功时间") or item.get("completed_at") or "").strip(),
+                "amount": round(amt, 2),
+                "status": str(item.get("提现状态") or item.get("status") or "").strip(),
+                "account_type": str(item.get("资金账户") or item.get("account_type") or overview.get("账户类型") or "").strip(),
+                "bank_account_masked": _mask_bank_text(item.get("收款账户") or item.get("提现银行卡信息") or item.get("bank_account_masked")),
+                "reference_no": ref_no,
+                "note": str(item.get("备注") or item.get("note") or "").strip()[:200],
+            }
+        )
+
+    return {
+        "status": status,
+        "account_type": str(overview.get("账户类型") or "").strip(),
+        "withdrawable": _num(overview.get("可提现余额")) if is_ok else None,
+        "account_balance": _num(overview.get("账户余额")) if is_ok else None,
+        "frozen": _num(overview.get("冻结金额")) if is_ok else None,
+        "withdrawing": _num(overview.get("提现中金额")) if is_ok else None,
+        "deposit": _num(overview.get("保证金")) if is_ok else None,
+        "marketing_withdrawable": _num(overview.get("营销可提现")) if is_ok else None,
+        "note": str(overview.get("说明") or "").strip()[:280],
+        "captured_at": str(overview.get("采集时间") or "").strip(),
+        "withdrawals": withdrawals,
+    }
+
+
+def _parse_review_level(row: dict[str, Any], *, pending_neg: int | None = None) -> int | None:
+    lvl = _int(row.get("星级") or row.get("评分"))
+    if lvl is not None:
+        return lvl
+    grade = str(row.get("等级") or row.get("评价等级") or "").strip()
+    if "差评" in grade or "负面" in grade:
+        return 1
+    if "中评" in grade:
+        return 3
+    if "好评" in grade:
+        return 5
+    if pending_neg == 0:
+        return 5
+    return None
+
+
+def _attach_product_review_stats(products: list[dict[str, Any]], reviews: list[dict[str, Any]]) -> None:
+    by_id = {str(p.get("id") or ""): p for p in products if p.get("id")}
+    for rev in reviews:
+        pid = str(rev.get("id") or "")
+        prod = by_id.get(pid)
+        if prod:
+            if not rev.get("title"):
+                rev["title"] = str(prod.get("title") or "")
+            lvl = rev.get("level")
+            if lvl is not None:
+                prod["rated"] = int(prod.get("rated") or 0) + 1
+                if lvl <= 2:
+                    prod["negative"] = int(prod.get("negative") or 0) + 1
+
+
+def _first_not_none(*values: Any) -> Any:
+    for v in values:
+        if v is not None:
+            return v
+    return None
+
+
 def _infer_state(modules: dict[str, str], required: tuple[str, ...]) -> str:
     if not modules:
         return "部分"
@@ -132,7 +252,7 @@ def _normalize_tmall(shop: ShopConfig, day: str, output_dir: Path) -> dict[str, 
     qny = qn.get("昨日经营") or {}
 
     sales = _num(ov.get("支付金额")) or _num(qny.get("支付金额"))
-    orders = _int(qny.get("支付子订单数"))
+    orders = _int(qny.get("支付子订单数")) or _int(ov.get("支付子订单数")) or _int(ov.get("支付件数"))
     buyers = _int(ov.get("支付买家数")) or _int(qny.get("支付买家数"))
     visitors = _int(ov.get("访客数")) or _int(qny.get("访客数"))
     ad = _num(gf.get("总推广花费"))
@@ -168,7 +288,12 @@ def _normalize_tmall(shop: ShopConfig, day: str, output_dir: Path) -> dict[str, 
                 "rated": 0,
             }
         )
+    if orders is None and products:
+        qty_sum = sum(int(p.get("qty") or 0) for p in products)
+        if qty_sum > 0:
+            orders = qty_sum
 
+    pending_neg = _int(rev_mod.get("昨日待处理负面主评"))
     reviews = []
     for row in rev_mod.get("明细") or []:
         reviews.append(
@@ -178,9 +303,10 @@ def _normalize_tmall(shop: ShopConfig, day: str, output_dir: Path) -> dict[str, 
                 "id": str(row.get("商品ID") or ""),
                 "desc": str(row.get("规格") or ""),
                 "text": row.get("评价") if row.get("评价") else None,
-                "level": _int(row.get("星级") or row.get("评分")),
+                "level": _parse_review_level(row, pending_neg=pending_neg),
             }
         )
+    _attach_product_review_stats(products, reviews)
 
     score_val = _num(exp.get("真实体验分"))
     score_str = f"{score_val} / 5" if score_val is not None else ""
@@ -220,6 +346,7 @@ def _normalize_tmall(shop: ShopConfig, day: str, output_dir: Path) -> dict[str, 
     if dsr_day:
         extra["单日新增 DSR"] = f"描述 {dsr_day.get('描述','-')} / 物流 {dsr_day.get('物流','-')} / 服务 {dsr_day.get('服务','-')}"
 
+    tmall_required = ("生意参谋", "千牛") if "千牛" in modules else ("生意参谋",)
     return {
         "day": day,
         "shop_key": shop.shop_key,
@@ -227,7 +354,7 @@ def _normalize_tmall(shop: ShopConfig, day: str, output_dir: Path) -> dict[str, 
         "name": shop.name,
         "platform": "天猫",
         "team": shop.team,
-        "state": _infer_state(modules, ("生意参谋", "千牛")),
+        "state": _infer_state(modules, tmall_required),
         "status_note": "",
         "post_time": post_time or datetime.now(TZ).strftime("%H:%M"),
         "collected_at": datetime.now(TZ).isoformat(timespec="seconds"),
@@ -255,6 +382,7 @@ def _normalize_tmall(shop: ShopConfig, day: str, output_dir: Path) -> dict[str, 
             "conv": {"reach": str(visitors or 0), "conv": str(ov.get("支付转化率") or ""), "unit": "访客"},
             "results": {"gross": ad_rev, "roi": str(gf.get("总ROI") or ""), "click": str(gf.get("点击量") or "")},
             "adDetail": ad_detail,
+            "funds": _extract_funds(output_dir),
             "extra": extra,
         },
         "products": products,
@@ -279,15 +407,25 @@ def _normalize_pdd(shop: ShopConfig, day: str, output_dir: Path) -> dict[str, An
     ops = _read_module(output_dir, "经营").get("客服汇总") or {}
     modules, post_time = _read_tasks(output_dir)
 
-    sales = _num(home.get("成交金额"))
-    orders = _int(home.get("成交订单数"))
+    sales = _first_not_none(_num(home.get("成交金额")), _num(trade.get("成交金额")))
+    orders = _first_not_none(_int(home.get("成交订单数")), _int(trade.get("成交订单数")))
     buyers = _int(trade.get("成交买家数"))
-    visitors = _int(flow.get("店铺访客数")) or _int(home.get("商品访客数"))
+    visitors = _first_not_none(
+        _int(flow.get("店铺访客数")),
+        _int(home.get("商品访客数")),
+        _int(trade.get("商品访客数")),
+        _int(trade.get("估算访客数")),
+    )
     ad_total = ad_mod.get("商品推广合计") or {}
-    ad = _num(ad_total.get("花费(元)")) or _num(home.get("推广花费"))
+    ad_from_promo = _num(ad_total.get("花费(元)"))
+    ad = ad_from_promo if ad_from_promo is not None else _num(home.get("推广花费"))
     ad_rev = _num(ad_total.get("交易额(元)"))
     ad_net_total = _num(ad_total.get("净交易额(元)"))
-    refund = _num(after.get("成功退款金额"))
+    refund = _first_not_none(_num(after.get("成功退款金额")), _num(trade.get("成功退款金额")))
+    order_refund = _first_not_none(_int(after.get("成功退款订单数")), _int(trade.get("成功退款订单数")))
+    base_money = sales if (sales is not None and sales > 0 and refund is not None) else None
+    paid_refund = refund if base_money is not None else None
+    net_pay = round(sales - refund, 2) if base_money is not None else None
     shop_rate = _pct(trade.get("成交转化率"))
 
     ad_by_id: dict[str, dict[str, Any]] = {}
@@ -332,6 +470,10 @@ def _normalize_pdd(shop: ShopConfig, day: str, output_dir: Path) -> dict[str, An
                 "rated": 0,
             }
         )
+    if orders is None and products:
+        qty_sum = sum(int(p.get("qty") or 0) for p in products)
+        if qty_sum > 0:
+            orders = qty_sum
     # Include promoted products that had spend even if absent from goods table
     for pid, ad_row in ad_by_id.items():
         if pid in seen_ids:
@@ -355,6 +497,10 @@ def _normalize_pdd(shop: ShopConfig, day: str, output_dir: Path) -> dict[str, An
                 "rated": 0,
             }
         )
+    if orders is None and products:
+        qty_sum = sum(int(p.get("qty") or 0) for p in products)
+        if qty_sum > 0:
+            orders = qty_sum
 
     reviews = []
     for row in rev_mod.get("评价") or []:
@@ -377,8 +523,10 @@ def _normalize_pdd(shop: ShopConfig, day: str, output_dir: Path) -> dict[str, An
         extra["净投产比"] = str(ad_total["净实际投产比"])
     if ops.get("3分钟人工回复率"):
         extra["3分钟回复率"] = str(ops["3分钟人工回复率"])
-    if after.get("成功退款订单数"):
+    if after.get("成功退款订单数") is not None:
         extra["成功退款订单数"] = str(after["成功退款订单数"])
+    if paid_refund is not None:
+        extra["退款口径"] = "按成功退款日统计"
 
     star_val = _num(home_scores.get("综合体验星级"))
     svc_val = _num(home_scores.get("服务体验分"))
@@ -417,6 +565,7 @@ def _normalize_pdd(shop: ShopConfig, day: str, output_dir: Path) -> dict[str, An
         )
     pdd_refunds = list(after_mod.get("退款原因") or [])
 
+    pdd_required = ("首页",) if "首页" in modules else ("交易",)
     return {
         "day": day,
         "shop_key": shop.shop_key,
@@ -424,7 +573,7 @@ def _normalize_pdd(shop: ShopConfig, day: str, output_dir: Path) -> dict[str, An
         "name": shop.name,
         "platform": "拼多多",
         "team": shop.team,
-        "state": _infer_state(modules, ("首页",)),
+        "state": _infer_state(modules, pdd_required),
         "status_note": "",
         "post_time": post_time or datetime.now(TZ).strftime("%H:%M"),
         "collected_at": datetime.now(TZ).isoformat(timespec="seconds"),
@@ -440,11 +589,11 @@ def _normalize_pdd(shop: ShopConfig, day: str, output_dir: Path) -> dict[str, An
             "visitors": visitors,
             "adRevenue": ad_rev,
             "shopRate": shop_rate,
-            "netPay": None,
-            "paidRefund": None,
-            "baseMoney": None,
-            "orderRefund": _int(after.get("成功退款订单数")),
-            "refRate": (refund / sales) if (sales and refund is not None) else None,
+            "netPay": net_pay,
+            "paidRefund": paid_refund,
+            "baseMoney": base_money,
+            "orderRefund": order_refund,
+            "refRate": (paid_refund / base_money) if (base_money and paid_refund is not None) else None,
             "score": pdd_score_str,
             "score_value": star_val,
             "score_items": pdd_score_items,
@@ -457,6 +606,7 @@ def _normalize_pdd(shop: ShopConfig, day: str, output_dir: Path) -> dict[str, An
             },
             "adDetail": pdd_ad_detail,
             "refunds": pdd_refunds,
+            "funds": _extract_funds(output_dir),
             "extra": extra,
         },
         "products": products,
@@ -498,11 +648,12 @@ def _normalize_douyin(shop: ShopConfig, day: str, output_dir: Path) -> dict[str,
         click_vals = [_int(r.get("商品点击人数")) for r in goods_rows if _int(r.get("商品点击人数")) is not None]
         if click_vals:
             visitors = sum(click_vals)
-    ad = _num(finance.get("投放消耗（店铺被投）"))
-    paid_refund = (
-        _num(lp.get("退款金额（支付时间）"))
-        or _num(dd.get("退款金额·支付时间"))
-        or _num(finance.get("退款金额"))
+    ad_fin = _num(finance.get("投放消耗（店铺被投）"))
+    ad = ad_fin if ad_fin is not None else _num(dd.get("投放消耗·店铺被投"))
+    paid_refund = _first_not_none(
+        _num(lp.get("退款金额（支付时间）")),
+        _num(dd.get("退款金额·支付时间")),
+        _num(finance.get("退款金额")),
     )
     refund = _num(lp.get("退款金额（退款时间）"))
     if refund is None:
@@ -538,10 +689,14 @@ def _normalize_douyin(shop: ShopConfig, day: str, output_dir: Path) -> dict[str,
                 "rated": 0,
             }
         )
+    if orders is None and products:
+        qty_sum = sum(int(p.get("qty") or 0) for p in products)
+        if qty_sum > 0:
+            orders = qty_sum
 
     reviews = []
     for row in rev_mod.get("明细") or []:
-        lvl = _int(row.get("评分") or row.get("星级"))
+        lvl = _parse_review_level(row)
         reviews.append(
             {
                 "at": str(row.get("评价时间") or row.get("时间") or ""),
@@ -552,6 +707,7 @@ def _normalize_douyin(shop: ShopConfig, day: str, output_dir: Path) -> dict[str,
                 "level": lvl,
             }
         )
+    _attach_product_review_stats(products, reviews)
 
     scores = exp.get("评分") or {}
     total_score = _num(scores.get("我的总分"))
@@ -651,6 +807,7 @@ def _normalize_douyin(shop: ShopConfig, day: str, output_dir: Path) -> dict[str,
             },
             "results": dy_results,
             "adDetail": dy_ad_detail,
+            "funds": _extract_funds(output_dir),
             "extra": extra,
         },
         "products": products,

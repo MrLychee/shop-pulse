@@ -2,14 +2,15 @@ import fs from 'node:fs'
 import {setTimeout as wait} from 'node:timers/promises'
 import {fileURLToPath} from 'node:url'
 import {report} from './report.mjs'
-import {openBitProfile, closeBitProfileIfOwned, readStdinCredentials, attemptPasswordLogin, EXIT_MANUAL_VERIFY, EXIT_AUTH_FAILED, EXIT_MANUAL_LOGIN} from '../../bit_login.mjs'
+import {openBitProfile, closeBitProfileIfOwned, readStdinCredentials, attemptPasswordLogin, createCdpInputDriver, EXIT_MANUAL_VERIFY, EXIT_AUTH_FAILED, EXIT_MANUAL_LOGIN} from '../../bit_login.mjs'
 import {CdpNetworkTap, humanWait} from '../../cdp_network.mjs'
 process.chdir(fileURLToPath(new URL('.',import.meta.url)))
 process.umask(0o077)
 const _cfg = JSON.parse(process.env.SHOP_CONFIG_JSON || '{}')
 const _creds = readStdinCredentials()
 const now=(offset=0)=>new Date(Date.now()+28800000+offset*86400000).toISOString().slice(0,19).replace('T',' ')
-const day=process.env.BUSINESS_DAY||now(-1).slice(0,10),name=_cfg.name||'',dir=process.env.OUTPUT_DIR||('日报/'+day)
+const runYesterday=now(-1).slice(0,10)
+const day=process.env.BUSINESS_DAY||runYesterday,isHistorical=day!==runYesterday,name=_cfg.name||'',dir=process.env.OUTPUT_DIR||('日报/'+day)
 const bitSeq=Number(_cfg.bit_seq||4),bitName=_cfg.bit_name||'淘宝',bitApiUrl=_cfg.bit_api_url||'http://127.0.0.1:54345',autoOpen=_cfg.auto_open_window!==false
 const envLabel='比特'+bitSeq+'号'
 const jobs={},assert=(v,msg)=>{if(!v)throw Error(msg)},stop=(msg,code=2)=>{throw Object.assign(Error(msg),{stop:true,code})}
@@ -37,10 +38,11 @@ async function evaluateIn(ctxId,fn,...args){
  return r.result.value
 }
 async function evaluate(fn,...args){return evaluateIn(null,fn,...args)}
+const LOGIN_URL_RE = /login\.|loginmyseller\.|havanalogin\.|passport\.|\/login\b/i
 async function state(){
  const r=await evaluate(n=>{
  const s=document.body?.innerText||''
- return {url:location.origin+location.pathname,blocked:/login\.|passport\.|captcha|punish/.test(location.hostname+location.pathname)||/请完成验证|请拖动滑块|登录失效|访问过于频繁/.test(s.slice(0,500)),shop:s.split('\n').includes(n),title:document.title,size:s.length}
+ return {url:location.origin+location.pathname,blocked:/login\.|loginmyseller\.|havanalogin\.|passport\.|captcha|punish/i.test(location.hostname+location.pathname)||/请完成验证|请拖动滑块|登录失效|访问过于频繁/.test(s.slice(0,500)),shop:s.split('\n').includes(n),title:document.title,size:s.length}
  },name)
  if(r.blocked)stop('需登录、验证或平台提示限流，已停止', EXIT_MANUAL_VERIFY)
  return r
@@ -49,20 +51,22 @@ async function guard(){
  const risk=netTap?.getRiskSignal()
  if(risk)stop('风控急停：'+risk.reason, EXIT_MANUAL_VERIFY)
  const r=await state()
- if(!r||r.url!==route||(!r.shop&&!r.url.startsWith('https://qn.taobao.com/microapp/voc-tmall/')))stop('店铺或页面身份变化')
- if(now(-1).slice(0,10)!==day)stop('跨日停止')
+ if(!r||r.url!==route||(!r.shop&&!r.url.startsWith('https://qn.taobao.com/microapp/voc-tmall/')&&!r.url.startsWith('https://myseller.taobao.com/home.htm/whale-accountant/')))stop('店铺或页面身份变化')
+ if(now(-1).slice(0,10)!==runYesterday)stop('跨日停止')
 }
 async function read(fn,...args){await guard();return evaluate(fn,...args)}
 const home='https://myseller.taobao.com/home.htm/QnworkbenchHome/'
 const sy='https://sycm.taobao.com',qn='https://qn.taobao.com/microapp/voc-tmall/'
+const capitalUrl='https://myseller.taobao.com/home.htm/whale-accountant/pay/capital/home'
 async function go(url){
  if(route){await guard();await humanWait(1000, 2200)}
  await call('Page.navigate',{url})
  await humanWait(2300, 3600)
+ const targetPath=url.split(/[?#]/)[0].replace(/\/$/,'')
  for(let i=0;i<15;i++){
  const r=await state()
- if(r.url.replace(/\/$/,'')===url.replace(/\/$/,'')&&r.size>120){
- if(url.startsWith(qn)||r.shop){route=r.url;await wait(650);return}
+ if(r.url.replace(/\/$/,'')===targetPath&&r.size>120){
+ if(url.startsWith(qn)||url.startsWith('https://myseller.taobao.com/home.htm/whale-accountant/')||r.shop){route=r.url;await wait(650);return}
  }
  await wait(400)
  }
@@ -82,19 +86,48 @@ async function start(){
  try{
    await go(home)
  }catch(e){
-   const cur = await evaluate(()=>({url:location.href}))
-   if(/login\.|passport\./i.test(cur?.url||'')){
-     const evalLogin = async (fn,...args) => {
-       const sub = [...execContexts.values()].reverse().find(c=>/havanalogin|mini_login|login\.taobao|login\.tmall/i.test(String(c.origin||c.name||'')))
-       if(sub){try{return await evaluateIn(sub.id,fn,...args)}catch{}}
-       return await evaluate(fn,...args)
-     }
-     const lr = await attemptPasswordLogin(evalLogin, 'tmall', _creds)
-     if(lr.status==='ok'){ await go(home) }
-     else if(lr.status==='auth_failed') stop(lr.message, EXIT_AUTH_FAILED)
-     else if(lr.status==='needs_manual_login') stop(lr.message, EXIT_MANUAL_LOGIN)
-     else stop(lr.message, EXIT_MANUAL_VERIFY)
-   } else { throw e }
+   let recovered = false
+   const cur0 = await evaluate(()=>({url:location.href})).catch(()=>({url:''}))
+   if(!LOGIN_URL_RE.test(cur0?.url||'')){
+     try{
+       await call('Page.reload',{ignoreCache:true})
+       await humanWait(2200, 3200)
+       await go(home)
+       recovered = true
+     }catch{}
+   }
+   if(!recovered){
+     const cur = await evaluate(()=>({url:location.href})).catch(()=>({url:''}))
+     if(LOGIN_URL_RE.test(cur?.url||'')){
+       for(let i=0;i<8;i++){
+         const hasSub=[...execContexts.values()].some(c=>c.auxData?.isDefault!==false && /havanalogin|mini_login|login\.taobao|login\.tmall/i.test(String(c.origin||c.name||'')))
+         if(hasSub)break
+         await wait(400)
+       }
+       const evalLogin = async (fn,...args) => {
+         const sub = [...execContexts.values()].reverse().find(c=>c.auxData?.isDefault!==false && /havanalogin|mini_login|login\.taobao|login\.tmall/i.test(String(c.origin||c.name||'')))
+         if(sub){try{return await evaluateIn(sub.id,fn,...args)}catch{}}
+         return await evaluate(fn,...args)
+       }
+       const inputDriver = createCdpInputDriver(call, {
+         getFrameOffset: async () => {
+           const hasSub = [...execContexts.values()].some(c=>c.auxData?.isDefault!==false && /havanalogin|mini_login|login\.taobao|login\.tmall/i.test(String(c.origin||c.name||'')))
+           if (!hasSub) return { x: 0, y: 0 }
+           return await evaluate(() => {
+             const ifr = [...document.querySelectorAll('iframe')].find(f => /havanalogin|mini_login|login\.taobao|login\.tmall/i.test(f.src || ''))
+             if (!ifr) return { x: 0, y: 0 }
+             const r = ifr.getBoundingClientRect()
+             return { x: r.x, y: r.y }
+           })
+         },
+       })
+       const lr = await attemptPasswordLogin(evalLogin, 'tmall', _creds, { inputDriver })
+       if(lr.status==='ok'){ await go(home) }
+       else if(lr.status==='auth_failed') stop(lr.message, EXIT_AUTH_FAILED)
+       else if(lr.status==='needs_manual_login') stop(lr.message, EXIT_MANUAL_LOGIN)
+       else stop(lr.message, EXIT_MANUAL_VERIFY)
+     } else { throw e }
+   }
  }
  const titleNow = (await state()).title
  const acceptTaobao = process.env.ALIBABA_ACCEPT_TAOBAO === '1'
@@ -106,6 +139,7 @@ async function setDay(){
  if(await read(()=>document.body.innerText.includes('统计时间')))break
  await wait(500)
  }
+ if(!isHistorical){
  const selected=await read(d=>{
  let s=document.body.innerText
  if(s.match(/统计时间\s+([^\n]+)/)?.[1].trim()===d)return true
@@ -114,6 +148,51 @@ async function setDay(){
  },day)
  assert(selected,'未找到单日选项')
  await wait(1800)
+ for(let i=0;i<14;i++){
+ if(await read(d=>document.body.innerText.match(/统计时间\s+([^\n]+)/)?.[1].trim()===d,day))break
+ await wait(500)
+ }
+ await dayCheck()
+ return
+ }
+ const pickerIdxs=await read(()=>[...document.querySelectorAll('.oui-date-picker')].map((p,i)=>([...p.querySelectorAll('button')].some(x=>x.innerText.trim()==='日')?i:-1)).filter(i=>i>=0))
+ assert(pickerIdxs.length>0,'未找到生意参谋日期选择器')
+ for(const idx of pickerIdxs){
+ const already=await read((i,d)=>(document.querySelectorAll('.oui-date-picker')[i]?.innerText||'').includes('统计时间 '+d),idx,day)
+ if(already)continue
+ await read(i=>document.querySelectorAll('.oui-date-picker')[i]?.scrollIntoView({block:'center'}),idx)
+ await wait(350)
+ const pt=await read(i=>{
+ const p=document.querySelectorAll('.oui-date-picker')[i]
+ const b=[...p.querySelectorAll('button')].find(x=>x.innerText.trim()==='日')
+ if(!b)return null
+ b.click()
+ const r=b.getBoundingClientRect()
+ return {x:r.x+r.width/2,y:r.y+r.height/2}
+ },idx)
+ assert(pt,'未找到单日按钮')
+ await wait(500)
+ await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:pt.x,y:pt.y})
+ await wait(700)
+ let clicked=false
+ for(let tries=0;tries<4;tries++){
+ clicked=await read(d=>{
+ const td=[...document.querySelectorAll('table.oui-dt-calendar-date td[data-role="date"][data-value="'+d+'"]')].find(x=>x.getBoundingClientRect().width>0)
+ if(!td)return false
+ td.click();return true
+ },day)
+ if(clicked)break
+ const moved=await read(()=>{
+ const prev=[...document.querySelectorAll('.oui-dt-calendar-prev-month-btn, .oui-dt-calendar-header a, .oui-dt-calendar-header button')].find(x=>x.getBoundingClientRect().width>0&&(/prev/i.test(x.className)||x.innerText.trim()==='<'))
+ if(!prev)return false
+ prev.click();return true
+ })
+ if(!moved)break
+ await wait(450)
+ }
+ assert(clicked,'日历中未找到目标日期 '+day)
+ await wait(1600)
+ }
  for(let i=0;i<14;i++){
  if(await read(d=>document.body.innerText.match(/统计时间\s+([^\n]+)/)?.[1].trim()===d,day))break
  await wait(500)
@@ -237,7 +316,15 @@ jobs.主评=[qn+'evaluation/evaluationManagement',async()=>{
  await read(()=>{let x=document.querySelector('input[placeholder="Start date"]');x.focus();for(const type of ['mousedown','mouseup','click'])x.dispatchEvent(new MouseEvent(type,{bubbles:true}))})
  for(let i=0;i<2;i++){
  await wait(500)
- assert(await read(d=>{const e=document.querySelector('td.ant-picker-cell-in-view[title="'+d+'"] .ant-picker-cell-inner');if(!e)return false;e.click();return true},day),'评价日期不可用')
+ let ok=false
+ for(let tries=0;tries<4;tries++){
+ ok=await read(d=>{const e=document.querySelector('td.ant-picker-cell-in-view[title="'+d+'"] .ant-picker-cell-inner');if(!e)return false;e.click();return true},day)
+ if(ok)break
+ const moved=await read(()=>{const b=document.querySelector('.ant-picker-header-prev-btn');if(!b)return false;b.click();return true})
+ if(!moved)break
+ await wait(350)
+ }
+ assert(ok,'评价日期不可用')
  }
  await wait(1300)
  await read(()=>[...document.querySelectorAll('label')].find(x=>x.innerText==='有内容'&&x.querySelector('input')?.checked)?.click())
@@ -268,8 +355,83 @@ jobs.主评=[qn+'evaluation/evaluationManagement',async()=>{
  }
  throw Error('主评超出翻页上限')
 }]
+jobs.资金=[capitalUrl,async()=>{
+ if(isHistorical)return {状态:'unavailable',说明:'历史补采跳过实时资金快照',提现记录:[]}
+ for(let i=0;i<12;i++){
+  const ready=await read(()=>/聚合结算账户|权限申请|无该页面的查看权限|资金账户/.test(document.body?.innerText||''))
+  if(ready)break
+  await wait(450)
+ }
+ const snap=await read(()=>{
+  const txt=document.body?.innerText||''
+  if(/权限申请|无该页面的查看权限|您无该页面的查看权限|没有权限/.test(txt)){
+   return {denied:true}
+  }
+  const pickAfter=(label,scope)=>{
+   const re=new RegExp(label+'\\s*\\n+\\s*([\\d,.]+)')
+   const m=(scope||txt).match(re)
+   return m?m[1].replaceAll(',',''):null
+  }
+  const aggSec=txt.split('聚合结算账户')[1]?.split('保证金账户')[0]||txt
+  const depSec=txt.split('保证金账户')[1]?.split('推广业务账户')[0]||''
+  return {
+   denied:false,
+   accountBalance:pickAfter('账户余额\\(元\\)',aggSec),
+   withdrawable:pickAfter('可提现余额\\(元\\)',aggSec),
+   withdrawing:pickAfter('提现中\\(元\\)',aggSec),
+   frozen:pickAfter('冻结金额\\(元\\)',aggSec),
+   deposit:pickAfter('可用余额\\(元\\)',depSec)||pickAfter('总金额\\(元\\)',depSec),
+  }
+ })
+ if(snap.denied){
+  return {状态:'no_permission',账户类型:'聚合结算账户',说明:'子账号未开通财务-资金管理查看权限',采集时间:now(),提现记录:[]}
+ }
+ assert(snap.withdrawable!==null||snap.accountBalance!==null,'未能读取千牛聚合结算账户余额')
+ let records=[]
+ try{
+  const clicked=await read(()=>{
+   const btn=[...document.querySelectorAll('button,a,span')].find(x=>(x.innerText||'').trim()==='提现记录'&&x.getBoundingClientRect().width>0)
+   if(!btn)return false
+   btn.click()
+   return true
+  })
+  if(clicked){
+   await wait(2400)
+   records=await read(()=>{
+    const out=[]
+    for(const tr of document.querySelectorAll('table tbody tr')){
+     const cells=[...tr.cells].map(c=>(c.innerText||'').replace(/\s+/g,' ').trim())
+     if(cells.length>=5 && /^20\d\d-\d\d-\d\d/.test(cells[0])){
+      out.push({
+       提现请求时间:cells[0],
+       提现请求单号:cells[1],
+       提现金额:cells[2].replaceAll(',',''),
+       提现状态:cells[3],
+       提现成功时间:cells[4]&&cells[4]!=='-'&&cells[4]!=='_'?cells[4]:'',
+       收款账户:cells[7]||cells[cells.length-1]||'',
+       备注:cells[5]&&cells[5]!=='_'?cells[5]:'',
+      })
+     }
+    }
+    return out
+   })
+  }
+ }catch{}
+ return {
+  状态:'ok',
+  账户类型:'聚合结算账户',
+  可提现余额:snap.withdrawable!=null?Number(snap.withdrawable):null,
+  账户余额:snap.accountBalance!=null?Number(snap.accountBalance):null,
+  冻结金额:snap.frozen!=null?Number(snap.frozen):null,
+  提现中金额:snap.withdrawing!=null?Number(snap.withdrawing):null,
+  保证金:snap.deposit!=null?Number(snap.deposit):null,
+  说明:'千牛聚合结算账户（不含支付宝余额）',
+  采集时间:now(),
+  提现记录:records,
+ }
+}]
 const args=process.argv.slice(2)
-const keys=args.length?args:Object.keys(jobs)
+const keys=args.length?args:(isHistorical?['生意参谋','商品排行','流量','主评']:Object.keys(jobs))
 assert(keys.every(k=>Object.hasOwn(jobs,k)),'未知模块')
 fs.mkdirSync(dir,{recursive:true})
 const file=k=>dir+'/'+k+'.json'
@@ -300,7 +462,7 @@ try{
  t.状态=t.说明.length?'有待核项':'已读取'
  save(k,{店铺:name,浏览器环境:envLabel,官方店号:null,业务日:day,来源:url,采集时间:now(),数据:data})
  t.完成=true
- }catch(e){t.说明.push(e.message);t.状态='待补采';if(e.stop)throw e}
+ }catch(e){t.说明.push(e.message);t.状态='待补采';if(e.stop && k!=='资金')throw e}
  finally{t.结束=now();index.任务[k]=t;save('任务',index);console.log(k,t.状态,t.记录,t.说明.join(' '))}
  await wait(700)
  }

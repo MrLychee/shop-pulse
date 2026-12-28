@@ -26,6 +26,7 @@ SESSION_COOKIES: dict[str, tuple[str, str]] = {
 class AuthConfig:
     auth_enabled: bool = True
     local_login_enabled: bool = True
+    demo_data_enabled: bool = True
     cookie_secure: bool = False
     session_ttl_seconds: int = 12 * 3600
     allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1", "testserver")
@@ -48,6 +49,7 @@ class AuthConfig:
         return cls(
             auth_enabled=flag("AUTH_ENABLED", False) if auth_enabled is None else auth_enabled,
             local_login_enabled=flag("LOCAL_LOGIN_ENABLED", True),
+            demo_data_enabled=flag("DEMO_DATA_ENABLED", True),
             cookie_secure=flag("AUTH_COOKIE_SECURE", False),
             allowed_hosts=csv("ALLOWED_HOSTS", ("localhost", "127.0.0.1", "testserver")),
             allowed_origins=csv("ALLOWED_ORIGINS", ("localhost", "127.0.0.1")),
@@ -159,6 +161,21 @@ def effective_role(user: dict[str, Any], app: AppName) -> str:
     if app_role:
         return app_role
     return user["role"]
+
+
+def shop_in_scope(
+    *,
+    shop_key: str = "",
+    shop_id: str = "",
+    shop_name: str = "",
+    allowed_shops: set[str] | None,
+) -> bool:
+    if allowed_shops is None:
+        return True
+    if not allowed_shops:
+        return False
+    candidates = {c for c in (shop_key, shop_id, shop_name) if c}
+    return bool(candidates & allowed_shops)
 
 
 def enforce_app_access(req: Request, app: AppName, *, write: bool = False) -> AuthContext | None:
@@ -273,6 +290,7 @@ def auth_config(req: Request, app: AppName | None = Query(default=None)):
     return {
         "auth_enabled": cfg.auth_enabled,
         "local_login_enabled": cfg.local_login_enabled,
+        "demo_enabled": cfg.demo_data_enabled,
         "sso_enabled": False,
         "authenticated": authenticated,
         "sso_apps": [],

@@ -31,6 +31,14 @@ dayJob('首页',async(emit,warn,day)=>{
  if(Object.keys(snap.scores||{}).length)emit('评分快照',snap.scores)
 })
 dayJob('售后',async(emit,warn,day)=>{
+ if(day!==dateAt()){
+  await wait(1400)
+  const list=netTap?.findLatest('saleQuality/querySaleQualityList',(j)=>j?.success&&Array.isArray(j?.result))?.json?.result
+  const row=Array.isArray(list)?list.find(x=>x?.statDate===day):null
+  check(row&&row.sucRfOrdrCnt1d!=null&&row.sucRfOrdrAmt1d!=null,'售后近30日明细中未找到 '+day)
+  emit('退款',{成功退款订单数:String(row.sucRfOrdrCnt1d),成功退款金额:String(row.sucRfOrdrAmt1d)})
+  return
+ }
  const t=await segment('售后考核指标','成功退款率',280)
  check(t.includes('\n'+day.slice(5)+'\n')&&await read(d=>document.body.innerText.includes('统计时间：'+d),day),'退款数据尚未更新到昨日')
  const result=capture(t,['成功退款订单数','成功退款金额'])
@@ -63,6 +71,30 @@ dayJob('商品经营',jobs.商品经营[2])
 dayJob('交易',async(emit,warn,day)=>{
  // Network-first: capture plaintext yesData from PDD's own page XHR when collecting yesterday (zero OCR needed!)
  await wait(1800)
+ if(day!==dateAt()){
+  netTap?.clear()
+  const clicked=await read(()=>{const e=[...document.querySelectorAll('div[class*=date-picker-item-inner]')].find(x=>x.innerText.trim()==='30日'&&x.getBoundingClientRect().width);if(!e)return false;e.click();return true})
+  check(clicked,'未找到交易30日栏')
+  await wait(2400)
+  const tradeList=netTap?.findLatest('mallTrade/queryMallTradeList',(j)=>j?.success&&Array.isArray(j?.result?.dayList))?.json?.result?.dayList
+  const row=Array.isArray(tradeList)?tradeList.find(x=>x?.stateDate===day):null
+  check(row&&row.payOrdrAmt!=null&&row.payOrdrCnt!=null,'交易30日明细中未找到 '+day)
+  const amt=Number(row.payOrdrAmt),buyers=Number(row.payOrdrUsrCnt||0),rto=Number(row.payUvRto||0),uvVal=Number(row.uvCfmVal||0)
+  const estUv=rto>0&&buyers>0?Math.round(buyers/rto):(uvVal>0&&amt>0?Math.round(amt/uvVal):null)
+  emit('页面识别',{
+   成交金额:String(row.payOrdrAmt),
+   成交订单数:String(row.payOrdrCnt),
+   成交买家数:String(row.payOrdrUsrCnt??''),
+   成交转化率:rto>0?(rto*100).toFixed(2)+'%':'',
+   客单价:row.payOrdrAup!=null?Number(row.payOrdrAup).toFixed(2):(buyers>0?(amt/buyers).toFixed(2):null),
+   平均访客价值:uvVal>0?uvVal.toFixed(2):null,
+   估算访客数:estUv!=null?String(estUv):null,
+   成功退款金额:row.sucRfOrdrAmt1d!=null?String(row.sucRfOrdrAmt1d):null,
+   成功退款订单数:row.sucRfOrdrCnt1d!=null?String(row.sucRfOrdrCnt1d):null,
+   来源方式:'CDP网络JSON明文(30日明细)',
+  })
+  return
+ }
  const ov = day === dateAt() ? netTap?.findLatest('queryGoodsPageOverviewForMms', (j) => j?.success && j?.result?.yesData) : null
  const yd = ov?.json?.result?.yesData
  if (yd && yd.payOrdrAmt != null && yd.payOrdrUsrCnt != null) {
@@ -122,4 +154,69 @@ dayJob('粉丝',async(emit,warn,day)=>{
  check(s.includes('数据更新截止至：'+day)&&await read(()=>[...document.querySelectorAll('*')].some(e=>!e.children.length&&e.innerText==='昨天'&&/checked|selected|active/i.test([e,e.parentElement,e.parentElement.parentElement].map(x=>x.className).join(' ')))),'无法确认粉丝统计为昨天')
  emit('粉丝交易',capture(s,['粉丝订单量','粉丝订单占比','粉丝成交金额']))
 })
+daily['资金']=['/cashier/finance/balance','资金中心',async(emit,warn,day)=>{
+ if(day!==dateAt()){
+  warn('历史补采跳过实时资金快照')
+  return
+ }
+ await wait(1200)
+ const denied=await read(()=>/暂无权限访问|没有权限访问|权限缺失|无权访问/.test(document.body?.innerText||''))
+ if(denied){
+  emit('资金概况',{状态:'no_permission',账户类型:'货款账户',说明:'子账号未开通资金中心查看权限'})
+  emit('提现记录',[])
+  return
+ }
+ // Optionally expand recent withdrawal list in-place (never navigate away)
+ await read(()=>{
+  const more=[...document.querySelectorAll('a,button,span,div')].find(x=>!x.children.length&&(x.innerText||'').trim()==='展开更多'&&x.getBoundingClientRect().width>0)
+  if(more && !more.closest('a[href]')) more.click()
+ }).catch(()=>{})
+ await wait(900)
+ const snap=await read(()=>{
+  const txt=document.body?.innerText||''
+  const pickAmt=(re)=>{const m=txt.match(re);return m?m[1].replaceAll(',',''):null}
+  const goodsTotal=pickAmt(/货款账户（元）[^\d\n]*\n\s*([\d,.]+)/)
+  const goodsAvail=pickAmt(/含可用余额[：:]\s*([\d,.]+)/)
+  const mktAvail=pickAmt(/营销账户（元）[\s\S]{0,120}?可提现余额[：:]\s*([\d,.]+)/)
+  const shopDep=pickAmt(/店铺保证金（元）\s*\n+\s*([\d,.]+)/)
+  const actDep=pickAmt(/活动保证金（元）\s*\n+\s*([\d,.]+)/)
+  const restricted=/资金限制中/.test(txt)
+  const records=[]
+  for(const tr of document.querySelectorAll('table tbody tr')){
+   const cells=[...tr.cells].map(c=>(c.innerText||'').replace(/\s+/g,' ').trim())
+   if(cells.length>=5 && /^20\d\d-\d\d-\d\d/.test(cells[1])){
+    const st=cells[3].replace(/提现进度$/,'').trim()
+    records.push({
+     资金账户:cells[0],
+     创建时间:cells[1],
+     提现金额:cells[2].replaceAll(',',''),
+     提现状态:st,
+     收款账户:cells[4],
+    })
+   }
+  }
+  return {goodsTotal,goodsAvail,mktAvail,shopDep,actDep,restricted,records}
+ })
+ check(snap.goodsTotal!==null||snap.goodsAvail!==null,'未能读取拼多多货款账户余额')
+ const totalNum=snap.goodsTotal!=null?Number(snap.goodsTotal):null
+ const availNum=snap.goodsAvail!=null?Number(snap.goodsAvail):null
+ const frozenNum=(totalNum!=null&&availNum!=null)?Math.max(0,Number((totalNum-availNum).toFixed(2))):null
+ const depNum=(snap.shopDep!=null||snap.actDep!=null)?Number(((Number(snap.shopDep||0))+(Number(snap.actDep||0))).toFixed(2)):null
+ const noteParts=[]
+ if(snap.restricted) noteParts.push('资金限制中')
+ if(snap.shopDep!=null||snap.actDep!=null) noteParts.push(`店铺保证金${snap.shopDep||'0'}+活动保证金${snap.actDep||'0'}`)
+ emit('资金概况',{
+  状态:'ok',
+  账户类型:'货款账户',
+  可提现余额:availNum,
+  账户余额:totalNum,
+  冻结金额:frozenNum,
+  提现中金额:0,
+  保证金:depNum,
+  营销可提现:snap.mktAvail!=null?Number(snap.mktAvail):null,
+  说明:noteParts.join('；'),
+  采集时间:new Date(Date.now()+28800000).toISOString().slice(0,19).replace('T',' '),
+ })
+ emit('提现记录',snap.records||[])
+}]
 

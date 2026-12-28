@@ -1,6 +1,6 @@
 import {setTimeout as delay} from 'node:timers/promises'
 import {spawnSync} from 'node:child_process'
-import {openBitProfile, closeBitProfileIfOwned, readStdinCredentials, attemptPasswordLogin, EXIT_MANUAL_VERIFY, EXIT_AUTH_FAILED, EXIT_MANUAL_LOGIN, EXIT_BIT_UNAVAILABLE} from '../../bit_login.mjs'
+import {openBitProfile, closeBitProfileIfOwned, readStdinCredentials, attemptPasswordLogin, createCdpInputDriver, EXIT_MANUAL_VERIFY, EXIT_AUTH_FAILED, EXIT_MANUAL_LOGIN, EXIT_BIT_UNAVAILABLE} from '../../bit_login.mjs'
 import {CdpNetworkTap, humanWait} from '../../cdp_network.mjs'
 const _cfg = JSON.parse(process.env.SHOP_CONFIG_JSON || '{}')
 const _creds = readStdinCredentials()
@@ -71,6 +71,7 @@ export async function go(path,ready,initial=false){
  }
  await humanWait(2200, 3400)
  let s
+ let reloaded = false
  let relogged = false
  for(let i=0;i<18;i++){
  try{s=await ev(stateExpr())}catch{await delay(450);continue}
@@ -81,9 +82,24 @@ export async function go(path,ready,initial=false){
      lastPath=null
      throw Error('无推广中心权限（客服子账号）')
    }
+   if(money && identity){
+     lastPath=null
+     throw Error('无资金中心权限')
+   }
+   if(initial && !reloaded){
+     reloaded = true
+     await call('Page.reload', { ignoreCache: true }).catch(() => {})
+     await delay(2500)
+     continue
+   }
    if(initial && !relogged && /^\/login/.test(s.path)){
      relogged = true
-     const loginRes = await attemptPasswordLogin((fn,...a)=>ev('('+fn.toString()+')(...'+JSON.stringify(a)+')'), 'pdd', _creds)
+     const loginRes = await attemptPasswordLogin(
+       (fn,...a)=>ev('('+fn.toString()+')(...'+JSON.stringify(a)+')'),
+       'pdd',
+       _creds,
+       { inputDriver: createCdpInputDriver(call) },
+     )
      if(loginRes.status==='ok'){ await call('Page.navigate',{url}); await delay(2500); continue }
      if(loginRes.status==='auth_failed') throw new Halt(loginRes.message, EXIT_AUTH_FAILED)
      if(loginRes.status==='needs_manual_login') throw new Halt(loginRes.message, EXIT_MANUAL_LOGIN)
@@ -93,13 +109,14 @@ export async function go(path,ready,initial=false){
  }
  if(s.match&&s.size>25&&[new URL(url).hostname,...(money?['cashier.pinduoduo.com']:[])].includes(s.host)){
  lastPath=s.path
- if(s.denied)throw Error('无页面权限')
+ if(s.denied){if(money)return;throw Error('无页面权限')}
  if(!ready||await read(k=>document.body.innerText.includes(k),ready)){await delay(500);return}
  }
  await delay(480)
  }
  if(!s?.match){
    if(ad && identity){lastPath=null;throw Error('无推广中心权限（客服子账号）')}
+   if(money && identity){lastPath=null;throw Error('无资金中心权限')}
    throw new Halt('无法核对店名或会话，请检查'+bitSeq+'号窗口')
  }
  throw Error('页面未显示预期栏目 '+ready)

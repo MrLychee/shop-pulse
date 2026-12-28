@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import threading
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -11,7 +12,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from .auth_api import require_shop_read, require_shop_write
-from .chat_analyzer import ai_configured, analyze_conversation_ai, batch_clean_and_analyze
+from .chat_analyzer import (
+    ai_configured,
+    analyze_conversation_ai,
+    batch_clean_and_analyze,
+    batch_two_stage_analyze,
+)
 from .chat_cleaner import clean_conversation
 from .chat_store import ChatSessionsUploadPayload
 from .industry_db import TZ, db as industry_db, one
@@ -372,6 +378,26 @@ def upload_chat_sessions(
             if convs:
                 analyses = batch_clean_and_analyze(convs)
                 chat_store.upsert_analyses(analyses, preserve_ai=True)
+                if ai_configured() and body.collection_status == "completed":
+                    target_day = body.business_day
+                    target_shop = body.shop_key
+
+                    def _bg_ai_review() -> None:
+                        try:
+                            fresh = chat_store.load_conversations_with_messages(
+                                day=target_day, shop_key=target_shop
+                            )
+                            skip_pks = chat_store.existing_ai_pks([c["id"] for c in fresh])
+                            ai_results, _ = batch_two_stage_analyze(
+                                fresh, use_ai=True, max_ai=60, skip_ai_pks=skip_pks
+                            )
+                            only_ai = [r for r in ai_results if r.get("engine") == "ai"]
+                            if only_ai:
+                                chat_store.upsert_analyses(only_ai, preserve_ai=True)
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=_bg_ai_review, daemon=True).start()
         except Exception:
             pass
     return res
@@ -483,21 +509,38 @@ class ChatAnalyzeRequest(BaseModel):
     day: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     shop_key: str | None = Field(default=None, max_length=120)
     preserve_ai: bool = True
+    use_ai: bool = True
+    max_ai: int = Field(default=80, ge=0, le=500)
 
 
 @collector_router.post(
     "/api/chats/analyze",
     tags=["客服质检与复盘"],
-    summary="对已入库客服会话执行清洗去噪与规则初筛分析",
+    summary="对已入库客服会话执行清洗去噪、规则初筛与 AI 语义复核",
     dependencies=[Depends(require_shop_write)],
 )
 def run_chats_analyze(body: ChatAnalyzeRequest, req: Request):
     chat_store = req.app.state.chat_store
     convs = chat_store.load_conversations_with_messages(day=body.day, shop_key=body.shop_key)
-    analyses = batch_clean_and_analyze(convs)
+    skip_pks = (
+        chat_store.existing_ai_pks([c["id"] for c in convs]) if body.preserve_ai else set()
+    )
+    analyses, ai_stats = batch_two_stage_analyze(
+        convs,
+        use_ai=body.use_ai and ai_configured(),
+        max_ai=body.max_ai,
+        skip_ai_pks=skip_pks,
+    )
     updated = chat_store.upsert_analyses(analyses, preserve_ai=body.preserve_ai)
     risk_count = sum(1 for a in analyses if a["risk_level"] in ("P0", "P1", "P2"))
-    return {"ok": True, "scanned": len(convs), "updated": updated, "risk_count": risk_count}
+    return {
+        "ok": True,
+        "scanned": len(convs),
+        "updated": updated,
+        "risk_count": risk_count,
+        "ai_reviewed": ai_stats["ai_reviewed"],
+        "ai_candidates": ai_stats["ai_candidates"],
+    }
 
 
 @collector_router.post(

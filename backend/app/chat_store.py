@@ -429,25 +429,44 @@ class ChatStore:
             "collection_status": final_status,
         }
 
-    def list_status(self, *, day: str | None = None) -> list[dict[str, Any]]:
+    @staticmethod
+    def _shop_scope_clause(
+        allowed_shops: set[str] | None,
+        column: str = "shop_key",
+    ) -> tuple[str | None, list[str], bool]:
+        """Return (sql_clause, params, is_empty_deny)."""
+        if allowed_shops is None:
+            return None, [], False
+        cleaned = sorted({s.strip() for s in allowed_shops if s and s.strip()})
+        if not cleaned:
+            return None, [], True
+        placeholders = ",".join("?" for _ in cleaned)
+        return f"{column} IN ({placeholders})", cleaned, False
+
+    def list_status(
+        self,
+        *,
+        day: str | None = None,
+        allowed_shops: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        scope_sql, scope_params, empty_deny = self._shop_scope_clause(allowed_shops, "shop_key")
+        if empty_deny:
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if day:
+            clauses.append("business_day = ?")
+            params.append(day)
+        if scope_sql:
+            clauses.append(scope_sql)
+            params.extend(scope_params)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = "ORDER BY shop_key ASC" if day else "ORDER BY business_day DESC, shop_key ASC LIMIT 200"
         with self._connect() as conn:
-            if day:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM chat_ingest_runs
-                    WHERE business_day = ?
-                    ORDER BY shop_key ASC
-                    """,
-                    (day,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM chat_ingest_runs
-                    ORDER BY business_day DESC, shop_key ASC
-                    LIMIT 200
-                    """
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM chat_ingest_runs {where} {order}",
+                params,
+            ).fetchall()
         return [dict(r) for r in rows]
 
     def list_sessions(
@@ -455,9 +474,15 @@ class ChatStore:
         *,
         shop_key: str | None = None,
         day: str | None = None,
+        allowed_shops: set[str] | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> dict[str, Any]:
+        safe_limit = max(1, min(int(limit), 200))
+        safe_offset = max(0, int(offset))
+        scope_sql, scope_params, empty_deny = self._shop_scope_clause(allowed_shops, "shop_key")
+        if empty_deny:
+            return {"total": 0, "limit": safe_limit, "offset": safe_offset, "items": []}
         clauses: list[str] = []
         params: list[Any] = []
         if shop_key:
@@ -466,9 +491,10 @@ class ChatStore:
         if day:
             clauses.append("business_day = ?")
             params.append(day)
+        if scope_sql:
+            clauses.append(scope_sql)
+            params.extend(scope_params)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        safe_limit = max(1, min(int(limit), 200))
-        safe_offset = max(0, int(offset))
 
         with self._connect() as conn:
             total = conn.execute(f"SELECT COUNT(*) AS c FROM chat_conversations {where}", params).fetchone()["c"]
@@ -531,7 +557,11 @@ class ChatStore:
         *,
         day: str | None = None,
         shop_key: str | None = None,
+        allowed_shops: set[str] | None = None,
     ) -> list[dict[str, Any]]:
+        scope_sql, scope_params, empty_deny = self._shop_scope_clause(allowed_shops, "shop_key")
+        if empty_deny:
+            return []
         clauses: list[str] = []
         params: list[Any] = []
         if day:
@@ -540,6 +570,9 @@ class ChatStore:
         if shop_key:
             clauses.append("shop_key = ?")
             params.append(shop_key)
+        if scope_sql:
+            clauses.append(scope_sql)
+            params.extend(scope_params)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
         with self._connect() as conn:
@@ -565,6 +598,21 @@ class ChatStore:
                 item["messages"] = m_list
                 out.append(item)
         return out
+
+    def existing_ai_pks(self, pks: list[str]) -> set[str]:
+        if not pks:
+            return set()
+        found: set[str] = set()
+        with self._connect() as conn:
+            for i in range(0, len(pks), 400):
+                batch = pks[i : i + 400]
+                placeholders = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    f"SELECT conversation_pk FROM chat_analyses WHERE engine = 'ai' AND conversation_pk IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                found.update(str(r["conversation_pk"]) for r in rows)
+        return found
 
     def upsert_analyses(self, analyses: list[dict[str, Any]], *, preserve_ai: bool = True) -> int:
         now = _now_iso()
@@ -651,7 +699,28 @@ class ChatStore:
         res["evidence_msg_ids"] = json.loads(res.pop("evidence_msg_ids_json", "[]") or "[]")
         return res
 
-    def overview(self, *, day: str | None = None, shop_key: str | None = None) -> dict[str, Any]:
+    def overview(
+        self,
+        *,
+        day: str | None = None,
+        shop_key: str | None = None,
+        allowed_shops: set[str] | None = None,
+    ) -> dict[str, Any]:
+        scope_sql, scope_params, empty_deny = self._shop_scope_clause(allowed_shops, "c.shop_key")
+        if empty_deny:
+            return {
+                "total_conversations": 0,
+                "total_messages": 0,
+                "analyzed_count": 0,
+                "risk_count": 0,
+                "risk_counts": {"P0": 0, "P1": 0, "P2": 0, "ok": 0},
+                "review_counts": {"pending": 0, "confirmed": 0, "false_positive": 0, "resolved": 0},
+                "top_tags": [],
+                "shops": [],
+                "agents": [],
+                "available_days": [],
+                "available_shops": [],
+            }
         clauses: list[str] = []
         params: list[Any] = []
         if day:
@@ -660,7 +729,12 @@ class ChatStore:
         if shop_key:
             clauses.append("c.shop_key = ?")
             params.append(shop_key)
+        if scope_sql:
+            clauses.append(scope_sql)
+            params.extend(scope_params)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        meta_scope_sql, meta_scope_params, _ = self._shop_scope_clause(allowed_shops, "shop_key")
+        meta_where = f"WHERE {meta_scope_sql}" if meta_scope_sql else ""
 
         with self._connect() as conn:
             total_convs = conn.execute(f"SELECT COUNT(*) AS c FROM chat_conversations c {where}", params).fetchone()["c"]
@@ -678,10 +752,12 @@ class ChatStore:
                 params,
             ).fetchall()
             days_rows = conn.execute(
-                "SELECT DISTINCT business_day FROM chat_conversations ORDER BY business_day DESC LIMIT 30"
+                f"SELECT DISTINCT business_day FROM chat_conversations {meta_where} ORDER BY business_day DESC LIMIT 30",
+                meta_scope_params,
             ).fetchall()
             shops_rows = conn.execute(
-                "SELECT DISTINCT shop_key, shop_name, platform FROM chat_conversations ORDER BY shop_key ASC"
+                f"SELECT DISTINCT shop_key, shop_name, platform FROM chat_conversations {meta_where} ORDER BY shop_key ASC",
+                meta_scope_params,
             ).fetchall()
 
         analyzed_count = 0
@@ -753,6 +829,7 @@ class ChatStore:
         *,
         day: str | None = None,
         shop_key: str | None = None,
+        allowed_shops: set[str] | None = None,
         risk_level: str | None = None,
         review_status: str | None = None,
         tag: str | None = None,
@@ -761,6 +838,11 @@ class ChatStore:
         limit: int = 30,
         offset: int = 0,
     ) -> dict[str, Any]:
+        safe_limit = max(1, min(int(limit), 200))
+        safe_offset = max(0, int(offset))
+        scope_sql, scope_params, empty_deny = self._shop_scope_clause(allowed_shops, "c.shop_key")
+        if empty_deny:
+            return {"total": 0, "limit": safe_limit, "offset": safe_offset, "items": []}
         clauses: list[str] = []
         params: list[Any] = []
         if day:
@@ -769,6 +851,9 @@ class ChatStore:
         if shop_key:
             clauses.append("c.shop_key = ?")
             params.append(shop_key)
+        if scope_sql:
+            clauses.append(scope_sql)
+            params.extend(scope_params)
         if q and q.strip():
             columns = ("c.buyer_nick", "c.agent_nicks_json", "c.shop_name", "a.summary", "a.issue_tags_json")
             matches = [f"instr(lower({col}), lower(?)) > 0" for col in columns]
@@ -791,8 +876,6 @@ class ChatStore:
             params.append(f'%"{tag}"%')
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        safe_limit = max(1, min(int(limit), 200))
-        safe_offset = max(0, int(offset))
 
         with self._connect() as conn:
             total = conn.execute(
@@ -835,4 +918,56 @@ class ChatStore:
             d["evidence_msg_ids"] = json.loads(d.pop("evidence_msg_ids_json", "[]") or "[]")
             items.append(d)
         return {"total": int(total), "limit": safe_limit, "offset": safe_offset, "items": items}
+
+    def redacted_qc_summary(
+        self,
+        *,
+        day: str | None = None,
+        shop_key: str | None = None,
+        allowed_shops: set[str] | None = None,
+        risk_level: str | None = None,
+        review_status: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        """Shop-level CS chat QC overview and redacted risk cards (no buyer PII or raw chat text)."""
+        ov = self.overview(day=day, shop_key=shop_key, allowed_shops=allowed_shops)
+        raw_issues = self.list_issues(
+            day=day,
+            shop_key=shop_key,
+            allowed_shops=allowed_shops,
+            risk_level=risk_level,
+            review_status=review_status,
+            only_risk=True,
+            limit=max(1, min(int(limit), 50)),
+            offset=0,
+        )
+        redacted_items = [
+            {
+                "case_ref": item["id"],
+                "shop_key": item["shop_key"],
+                "shop_name": item["shop_name"],
+                "platform": item["platform"],
+                "business_day": item["business_day"],
+                "risk_level": item.get("risk_level") or "ok",
+                "review_status": item.get("review_status") or "pending",
+                "issue_tags": item.get("issue_tags") or [],
+                "summary": (item.get("summary") or "")[:200],
+                "rectification_action": (item.get("rectification_action") or "")[:200],
+            }
+            for item in raw_issues.get("items", [])
+        ]
+        return {
+            "day": day or (ov["available_days"][0] if ov["available_days"] else None),
+            "shop_key": shop_key,
+            "total_conversations": ov["total_conversations"],
+            "analyzed_count": ov["analyzed_count"],
+            "risk_count": ov["risk_count"],
+            "risk_counts": ov["risk_counts"],
+            "review_counts": ov["review_counts"],
+            "top_tags": ov["top_tags"],
+            "shops": ov["shops"],
+            "redacted_risk_cases_total": raw_issues["total"],
+            "redacted_risk_cases": redacted_items,
+            "privacy_notice": "已脱敏：仅包含店铺级质检统计与风险摘要，不含买家昵称或聊天原文。",
+        }
 

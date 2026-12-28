@@ -136,7 +136,8 @@ class SyncClient:
         for f in files:
             try:
                 item = json.loads(f.read_text(encoding="utf-8"))
-                code, _ = self.post(item["path"], item["payload"])
+                req_timeout = 60 if "chat-sessions" in str(item.get("path") or "") else 25
+                code, _ = self.post(item["path"], item["payload"], timeout=req_timeout)
                 if 200 <= code < 300:
                     f.unlink(missing_ok=True)
                     sent += 1

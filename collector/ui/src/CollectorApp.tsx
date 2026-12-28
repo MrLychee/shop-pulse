@@ -149,6 +149,7 @@ interface CollectorStateResponse {
     }
     industry: {
       enabled: boolean
+      bit_keyword_schedule?: boolean
       channels: Record<string, IndustryChannel>
     }
     mobile_industry?: MobileIndustryConfig
@@ -796,8 +797,8 @@ export function CollectorApp() {
 
   const handleToggleIndustryGlobal = async (checked: boolean) => {
     try {
-      await apiRequest('PUT', '/api/settings', { industry_enabled: checked })
-      message.success(checked ? '已开启行业自动同步' : '已关闭行业自动同步')
+      await apiRequest('PUT', '/api/settings', { industry_enabled: true, bit_keyword_schedule: checked })
+      message.success(checked ? '已允许本机按服务器计划领取关键词' : '已关闭 PC 端定时领取')
       await loadState(false)
     } catch (err: any) {
       message.error(err.message)
@@ -1745,7 +1746,11 @@ export function CollectorApp() {
                             PC 浏览器行业通道（BitBrowser）
                           </div>
                           <div className="industry-section-sub">
-                            自动同步服务器关键词与关注竞品；点击任意通道展开修改 Bit 窗口绑定或本机重登账密。
+                            {state?.config.mobile_industry?.enabled
+                              ? '手机优先，PC 定时领取暂停。切换前请先关闭手机行业采集。'
+                              : state?.status.server_industry_enabled
+                                ? '服务器计划已开启，开启本机定时后每日 10 点起认领任务。'
+                                : '服务器未启用关键词计划或心跳未确认，PC 暂不自动领取。'}
                           </div>
                         </div>
                         <Space size={8}>
@@ -1753,7 +1758,7 @@ export function CollectorApp() {
                             启用 PC 行业自动同步
                           </Text>
                           <Switch
-                            checked={Boolean(state?.config.industry.enabled)}
+                            checked={Boolean(state?.config.industry.enabled && state?.config.industry.bit_keyword_schedule)}
                             onChange={handleToggleIndustryGlobal}
                           />
                         </Space>

@@ -50,7 +50,7 @@ import type { Report, View, Issue, Shop, Item } from './model'
 import { useDash, Name, Link, Change, Seg, adLabels, storeLabels, refLabels, productLabels } from './ui'
 import { Trend, colors } from './Charts'
 import { changed, storeOrder } from './Highlights'
-import { MatrixTable, adStores, adSet, refundProducts } from './Dashboard'
+import { MatrixTable, adStores, adSet, priorRoi, refundProducts, shopRefundAnomalies } from './Dashboard'
 
 export const captions: Record<string, string> = {
   diagnose: '昨日经营诊断',
@@ -82,7 +82,7 @@ const rule =
 const gap =
   '下滑榜排除上架不足 7 天、前日成交低于 100 元或买家少于 3 人的商品。缺少基数时只列为待核线索。'
 const refundRule =
-  '支付日净额与退款率共用同一组有支付基数和匹配退款金额的店铺。当日成功退款可能来自更早订单。'
+  '净成交额与退款率共用同一组有支付基数和匹配退款的店铺；天猫/抖音按支付日退款，拼多多按成功退款日统计（可能含更早订单）。'
 const adRule =
   '店铺 ROI 按有归因的推广成交额合计除以匹配的花费合计。商品净 ROI 按推广净成交额除以花费。无效指有花费且净成交为零。'
 function cellText(v: ReactNode): string {
@@ -314,9 +314,13 @@ function Edit({ issue: t }: { issue: Issue }) {
       <h3>
         <Name s={shopOf(r, t.shop)} />　{t.label}
       </h3>
-      <p>{t.why}</p>
+      <p>{t.review_text || t.why}</p>
+      {t.review_product && <p>商品 {t.review_product}　{t.review_at}</p>}
+      {t.collected_at && <p>采集时间　{t.collected_at}</p>}
       <Evidence t={t} />
-      <Tag>{phases[t.phase]}</Tag>
+      <Space size={6} wrap style={{ marginBottom: 8 }}>
+        <Tag>{phases[t.phase]}</Tag>
+      </Space>
       <Form layout="vertical" form={form} initialValues={t}>
         <Form.Item name="owner" label="负责人或运营组" rules={[{ required: true, whitespace: true }]}>
           <Input maxLength={40} />
@@ -1024,7 +1028,7 @@ export default function Details({ v }: { v: View }) {
                   cash(x.budget),
                   cash(x.adRevenue),
                   fmt(Number(x.results?.roi)),
-                  <Change value={delta(Number(x.results?.roi), x.roiPrior)} />,
+                  <Change value={delta(Number(x.results?.roi), priorRoi(x))} />,
                 ]),
               )}
             />
@@ -1086,6 +1090,27 @@ export default function Details({ v }: { v: View }) {
                   pct(ratio(s.refund, r.summary.refund)),
                   s.orderRefund,
                   pct(s.refRate),
+                ]),
+              )}
+            />
+          ) : n === 3 && refundProducts(r, 3).length === 0 ? (
+            <Grid
+              search
+              head={['店铺', '当日退款', '当日退款率', '前日退款率', '环比变动']}
+              rows={shopRefundAnomalies(r).map((x) =>
+                shopRow(x.s, [
+                  cash(x.refund),
+                  pct(x.rate),
+                  pct(x.prevRate),
+                  x.jump == null ? (
+                    '—'
+                  ) : (
+                    <strong className={x.jump > 0 ? 'badInk' : x.jump < 0 ? 'goodInk' : ''}>
+                      {x.jump === 0
+                        ? '持平'
+                        : (x.jump > 0 ? '+' : '−') + fmt(Math.abs(x.jump) * 100, 1) + '点'}
+                    </strong>
+                  ),
                 ]),
               )}
             />

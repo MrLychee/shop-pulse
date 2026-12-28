@@ -100,6 +100,7 @@ class CollectorEngine:
             "platforms": {},
         }
         self._last_mobile_retry_ts: float = 0.0
+        self._last_bit_poll: float | None = None
 
     def log(self, level: str, message: str) -> None:
         tz = ZoneInfo("Asia/Shanghai")
@@ -249,7 +250,9 @@ class CollectorEngine:
                             with plat_guard:
                                 if not res.get("skipped"):
                                     platform_last_done[bucket] = time.monotonic()
-                                if res.get("state") == "待人工验证":
+                                # Only trip platform circuit breaker on a fresh live verification trigger,
+                                # never on a cached auth_guard skip from an earlier run.
+                                if res.get("state") == "待人工验证" and not res.get("cached_hold"):
                                     platform_tripped[bucket] = str(res.get("message") or "触发风控验证")
                                     self.log("warn", f"平台 {bucket} 触发风控/验证，本轮自动熔断同平台剩余店铺")
                     with self._state_lock:
@@ -403,7 +406,7 @@ class CollectorEngine:
                             self.log("error", f"店铺 {shop_item.name} 聊天采集异常: {exc}")
                         if not res.get("skipped"):
                             plat_last_done[bucket] = time.monotonic()
-                        if res.get("status") == "awaiting_verification":
+                        if res.get("status") == "awaiting_verification" and not res.get("cached_hold"):
                             plat_tripped[bucket] = str(res.get("message") or "触发风控验证")
                     if res.get("status") == "partial":
                         has_partial = True
@@ -660,6 +663,36 @@ class CollectorEngine:
             return True
         return False
 
+    def _maybe_run_bit_keywords(self, now: datetime | None = None) -> bool:
+        """Explicit PC opt-in and server approval. No fallback on mobile authentication failures."""
+        cfg, _ = self.current_config_and_secrets()
+        if (
+            not cfg.industry.enabled
+            or not cfg.industry.bit_keyword_schedule
+            or cfg.mobile_industry.enabled
+            or not self.last_heartbeat_ok
+            or self.server_industry_enabled is not True
+            or self._paused.is_set()
+            or self._stop.is_set()
+            or self.running_chat_task
+            or self.running_mobile_task
+            or self.running_task
+            or not any(ch.enabled for ch in cfg.industry.channels.values())
+        ):
+            return False
+        tz = ZoneInfo(cfg.schedule.timezone)
+        local = (now or datetime.now(tz)).astimezone(tz)
+        if not "1000" <= local.strftime("%H%M") < min(cfg.schedule.cutoff_hhmm, "2355"):
+            return False
+        tick = time.monotonic()
+        if self._last_bit_poll is not None and tick - self._last_bit_poll < max(
+            cfg.schedule.poll_interval_seconds, 600
+        ):
+            return False
+        self._last_bit_poll = tick
+        result = self.run_once(run_shops=False, run_industry=True, manual=False)
+        return bool(result.get("ok") and (result.get("industry") or {}).get("ok"))
+
     def _daemon_loop(self) -> None:
         self.log("info", "本地每日定时调度已启动（08:00 跑昨日店铺 + 客服；10:00 错峰跑手机四平台行业采集）")
         while not self._stop.is_set():
@@ -671,7 +704,10 @@ class CollectorEngine:
                 self._maybe_run_mobile_if_due()
             except Exception as exc:
                 self.log("error", f"每日手机行业定时调度异常: {exc}")
-            # Light clock check every 60s; never hits platforms again once today's batch is done
+            try:
+                self._maybe_run_bit_keywords()
+            except Exception as exc:
+                self.log("error", f"PC 行业定时领取异常（{type(exc).__name__}）")
             self._stop.wait(60)
 
     def _heartbeat_loop(self) -> None:

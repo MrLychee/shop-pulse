@@ -47,7 +47,7 @@ import {
 } from '../../shops/bit_login.mjs'
 
 const CAPTCHA_RE =
-  /滑块|拖动|安全验证|请完成验证|图形验证码|短信验证码|人机验证|风险检测|captcha|verify|FAIL_SYS_USER_VALIDATE|FAIL_SYS_ILLEGAL_ACCESS/i
+  /滑块|拖动|安全验证|请完成验证|图形验证码|短信验证码|人机验证|风险检测|(?<!no)captcha|verify|FAIL_SYS_USER_VALIDATE|FAIL_SYS_ILLEGAL_ACCESS/i
 
 const LOGIN_RE =
   /登录|login|passport|FAIL_SYS_SESSION_EXPIRED|SESSION_EXPIRED|请先登录|未登录/i
@@ -252,7 +252,47 @@ export async function attemptPlaywrightLogin(
     return await frame.evaluate(expr)
   }
 
-  const res = await _attemptPasswordLogin(evalInFrame, platform, credentials, { targetShopName })
+  // Native Playwright mouse & keyboard driver so login uses genuine isTrusted human-paced input
+  const inputDriver = {
+    async clickRect(rect) {
+      const frame = pickLoginFrame()
+      let ox = 0
+      let oy = 0
+      if (frame !== page.mainFrame()) {
+        try {
+          const el = await frame.frameElement()
+          const box = await el.boundingBox()
+          if (box) {
+            ox = box.x
+            oy = box.y
+          }
+        } catch {}
+      }
+      const tx = Math.round(ox + rect.x + rect.width * (0.28 + Math.random() * 0.44))
+      const ty = Math.round(oy + rect.y + rect.height * (0.3 + Math.random() * 0.4))
+      await page.mouse.move(tx, ty, { steps: 7 + Math.floor(Math.random() * 5) })
+      await sleepJitter(60, 140)
+      await page.mouse.down()
+      await sleepJitter(45, 105)
+      await page.mouse.up()
+    },
+    async pressBackspace() {
+      await page.keyboard.press('Backspace')
+    },
+    async typeChar(ch) {
+      const cp = ch.codePointAt(0) || 0
+      if (cp >= 0x20 && cp <= 0x7e) {
+        await page.keyboard.type(ch, { delay: 18 + Math.floor(Math.random() * 35) })
+      } else {
+        await page.keyboard.insertText(ch)
+      }
+    },
+  }
+
+  const res = await _attemptPasswordLogin(evalInFrame, platform, credentials, {
+    targetShopName,
+    inputDriver,
+  })
   if (res.status === 'ok') {
     if (targetUrl) {
       await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })

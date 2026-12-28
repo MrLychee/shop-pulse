@@ -195,6 +195,8 @@ class ChatRunner:
                 "state": "待人工验证",
                 "status": "awaiting_verification",
                 "uploaded": False,
+                "skipped": True,
+                "cached_hold": True,
                 "message": msg,
             }
 

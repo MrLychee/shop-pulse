@@ -1,7 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { ArrowUpRight } from 'lucide-react'
 import { Bar } from './Charts'
 import { useDash, Tile, Link, Logo, Seg, refLabels, Change } from './ui'
+import { useAuth } from './auth'
 import {
   key,
   ads,
@@ -20,39 +22,73 @@ import {
   platforms,
   metric,
   mfmt,
-  familyMetrics,
   reasonList,
   total,
   items,
   shopOf,
 } from './model'
-import type { Report } from './model'
+import type { Report, Shop } from './model'
 import { Metrics, Diagnostic, Trends, Stores } from './Highlights'
 import { CompanyPnl, ChatQcSummaryTile, ShopQuadrant } from './BossPanels'
 
+export interface ShopRefundAnomaly {
+  s: Shop
+  refund: number
+  sales: number
+  rate: number
+  prevRate: number | null
+  jump: number | null
+}
+export function shopRefundAnomalies(r: Report): ShopRefundAnomaly[] {
+  return r.shops
+    .flatMap((s) => {
+      const refundSeries = s.series?.退款 || []
+      const salesSeries = s.series?.成交 || []
+      const refund = refundSeries.at(-1) ?? s.refund
+      const sales = salesSeries.at(-1) ?? s.sales
+      if (sales == null || sales < 200 || refund == null) return []
+      const rate = refund / sales
+      const prevRefund = refundSeries.length >= 2 ? refundSeries.at(-2) : null
+      const prevSales = salesSeries.length >= 2 ? salesSeries.at(-2) : null
+      const prevRate =
+        prevRefund != null && prevSales != null && prevSales > 0 ? prevRefund / prevSales : null
+      const jump = prevRate != null ? rate - prevRate : null
+      if (rate >= 0.25 || (jump != null && jump >= 0.05)) {
+        return [{ s, refund, sales, rate, prevRate, jump }]
+      }
+      return []
+    })
+    .sort((a, b) => (b.jump ?? 0) - (a.jump ?? 0) || b.rate - a.rate)
+}
+export const priorRoi = (s: Shop): number | null =>
+  s.roiPrior != null ? Number(s.roiPrior) : null
+
 export const adSet = (r: Report, n: number) =>
-  ads(r).filter((x) =>
-    n === 2
+  ads(r).filter((x) => {
+    if (x.id === 'tmall-total-ad' || x.id === 'douyin-total-ad') return false
+    return n === 2
       ? x.net === 0
       : n === 5
         ? Number(x.net) > 0 && Number(x.net) < Number(x.cost)
         : n === 6
           ? Number(x.purchases) > 0
-          : true,
-  )
+          : true
+  })
 export const adStores = (r: Report, n: number) =>
   r.shops
-    .filter(
-      (s) =>
-        Number(s.ad) > 0 &&
-        s.results?.roi != null &&
-        (n !== 3 || Number(s.results.roi) < Number(s.roiPrior)) &&
-        (n !== 4 || Number(s.ad) > Number(s.budget)),
-    )
+    .filter((s) => {
+      if (!(Number(s.ad) > 0 && s.results?.roi != null)) return false
+      if (n === 3) {
+        const prior = priorRoi(s)
+        return prior != null && Number(s.results.roi) < prior
+      }
+      if (n === 4) return Number(s.ad) > Number(s.budget)
+      return true
+    })
     .sort((a, b) => Number(a.results?.roi) - Number(b.results?.roi))
 function Ads() {
   const { r, go } = useDash(),
-    [n, set] = useState(2),
+    [n, set] = useState(0),
     zero = adSet(r, 2),
     sum = total(zero.map((x) => x.cost))
   const prices = (
@@ -62,7 +98,7 @@ function Ads() {
           title: s.name,
           cost: s.ad,
           ratio: Number(s.results?.roi),
-          prior: s.roiPrior,
+          prior: priorRoi(s),
           gid: '',
         }))
       : adSet(r, n).map((x) => ({
@@ -129,8 +165,11 @@ export function refundProducts(r: Report, n: number) {
 }
 function Returns() {
   const { r, go } = useDash(),
-    [n, set] = useState(0),
+    hasReasons = reasonList(r).length > 0,
+    [idx, setIdx] = useState(0),
+    n = hasReasons ? idx : idx + 1,
     shops = r.shops.filter((x) => x.orderRefund != null)
+  const labels = hasReasons ? refLabels : refLabels.slice(1)
   const rows =
     n === 0
       ? reasonList(r).map((x) => ({
@@ -163,7 +202,7 @@ function Returns() {
     <Tile
       cls="returnBox"
       title="退款分析"
-      tools={<Seg labels={refLabels} value={n} set={set} />}
+      tools={<Seg labels={labels} value={idx} set={setIdx} />}
       foot={
         n === 3
           ? '支付日退款率上升 ≥ 8 个百分点'
@@ -238,19 +277,148 @@ export function MatrixTable({ n, full = false }: { n: number; full?: boolean }) 
     </table>
   )
 }
-function Matrix() {
-  const { go } = useDash(),
-    [n, set] = useState(0)
+interface FundsOverviewLite {
+  summary: {
+    withdrawable: number
+    frozen: number
+    deposit: number
+    covered_shops: number
+    total_shops: number
+  }
+  stores: {
+    shop_key: string
+    shop_name: string
+    platform: string
+    withdrawable: number | null
+    status: string
+  }[]
+}
+interface WithdrawalsLite {
+  summary: {
+    total_records: number
+    withdrawn_30d: number
+    count_30d: number
+  }
+  items: {
+    id: number
+    shop_name: string
+    platform: string
+    requested_at: string
+    amount: number
+    status: string
+    bank_account_masked: string
+  }[]
+}
+
+function FundsTile({
+  canViewFunds,
+  overview,
+  withdrawals,
+}: {
+  canViewFunds: boolean
+  overview: FundsOverviewLite | null
+  withdrawals: WithdrawalsLite | null
+}) {
+  const { r, go } = useDash()
+  const navigate = useNavigate()
+  const [n, set] = useState(0)
+
+  // Non-admin or demo fallback: show top-selling real products instead of empty matrix
+  if (!canViewFunds) {
+    const top = items(r)
+      .filter((g) => g.value > 0)
+      .sort((a, b) => b.value - a.value)
+      .slice(0, 4)
+    const max = Math.max(1, ...top.map((g) => g.value))
+    return (
+      <Tile
+        cls="adPanel"
+        title="核心热销商品"
+        foot="按昨日成交额排行"
+        action={() => go('products', undefined, 3)}
+        more="全部商品"
+      >
+        <div className="compactrows">
+          {top.map((g) => (
+            <button key={key(g)} className="adRank" onClick={() => go('item', key(g))}>
+              <Logo name={g.s.p} />
+              <span title={g.title}>{short(g)}</span>
+              <Bar color="#008480" amount={(100 * g.value) / max} />
+              <b>{cash(g.value)}</b>
+              <em>{g.qty}件</em>
+            </button>
+          ))}
+          {!top.length && <div className="emptyMsg">暂无商品成交明细</div>}
+        </div>
+      </Tile>
+    )
+  }
+
+  const okStores = (overview?.stores ?? [])
+    .filter((s) => s.status === 'ok' && s.withdrawable != null)
+    .slice(0, 3)
+  const maxBal = Math.max(1, ...okStores.map((s) => Number(s.withdrawable || 0)))
+  const wdItems = (withdrawals?.items ?? []).slice(0, 3)
+  const sum = overview?.summary
+  const wdSum = withdrawals?.summary
+
   return (
     <Tile
-      cls="analysisBlock models"
-      title="同款对比"
-      tools={<Seg labels={['GMV', '转化', 'ROI', '退款', '差评']} value={n} set={set} />}
-      foot={n === 0 ? 'GMV · 元' : familyMetrics[n]}
-      action={() => go('matrix', undefined, n)}
-      more="完整矩阵"
+      cls="adPanel"
+      title="资金与提现"
+      tools={<Seg labels={['余额', '提现']} value={n} set={set} />}
+      foot={
+        n === 0
+          ? sum
+            ? `冻结 ${cash(sum.frozen)} · 保证金 ${cash(sum.deposit)}`
+            : '正在读取店铺资金'
+          : wdSum
+            ? `近30日已提现 ${cash(wdSum.withdrawn_30d)}（${wdSum.count_30d}笔）`
+            : '近90日提现流水'
+      }
+      action={() => navigate('/funds')}
+      more="资金管理"
     >
-      <MatrixTable n={n} />
+      <div className="noticeV">
+        {sum && sum.covered_shops > 0 ? (
+          <>
+            可提现 <b>{cash(sum.withdrawable)}</b> · 已覆盖 <b>{sum.covered_shops}/{sum.total_shops}</b> 店
+          </>
+        ) : (
+          '暂未采集资金快照'
+        )}
+      </div>
+      <div className="compactrows">
+        {n === 0 ? (
+          okStores.length ? (
+            okStores.map((s) => (
+              <button key={s.shop_key} className="adRank" onClick={() => navigate('/funds')}>
+                <Logo name={s.platform} />
+                <span title={s.shop_name}>{s.shop_name}</span>
+                <Bar color="#008480" amount={(100 * Number(s.withdrawable || 0)) / maxBal} />
+                <b>{cash(s.withdrawable)}</b>
+              </button>
+            ))
+          ) : (
+            <div className="emptyMsg">暂无可提现余额快照</div>
+          )
+        ) : wdItems.length ? (
+          wdItems.map((w) => (
+            <button key={w.id} className="taskEntry" onClick={() => navigate('/funds')}>
+              <Logo name={w.platform} />
+              <span title={`${w.shop_name} · ${w.bank_account_masked}`}>
+                {w.shop_name}
+              </span>
+              <em>{(w.requested_at || '').slice(5, 10)}</em>
+              <b style={{ color: '#00736e', fontVariantNumeric: 'tabular-nums' }}>
+                {cash(w.amount)}
+              </b>
+            </button>
+          ))
+        ) : (
+          <div className="emptyMsg">暂无近期提现记录</div>
+        )}
+      </div>
     </Tile>
   )
 }
@@ -289,7 +457,49 @@ function Work() {
 }
 export default function Dashboard() {
   const { r, go } = useDash()
+  const navigate = useNavigate()
+  const { config: authConfig, user: authUser } = useAuth()
+  const canViewFunds = r.mode === 'real' && (!authConfig?.auth_enabled || authUser?.role === 'admin')
+  const [fundsOverview, setFundsOverview] = useState<FundsOverviewLite | null>(null)
+  const [fundsWithdrawals, setFundsWithdrawals] = useState<WithdrawalsLite | null>(null)
+
+  useEffect(() => {
+    if (!canViewFunds) {
+      setFundsOverview(null)
+      setFundsWithdrawals(null)
+      return
+    }
+    const c = new AbortController()
+    Promise.all([
+      fetch('/api/funds/overview', { credentials: 'same-origin', signal: c.signal }).then((res) =>
+        res.ok ? res.json() : null,
+      ),
+      fetch('/api/funds/withdrawals?days=90&limit=10', {
+        credentials: 'same-origin',
+        signal: c.signal,
+      }).then((res) => (res.ok ? res.json() : null)),
+    ])
+      .then(([ov, wd]: [FundsOverviewLite | null, WithdrawalsLite | null]) => {
+        if (!c.signal.aborted) {
+          setFundsOverview(ov)
+          setFundsWithdrawals(wd)
+        }
+      })
+      .catch(() => {})
+    return () => c.abort()
+  }, [canViewFunds, r.day])
+
+  const wdCount = fundsWithdrawals?.summary?.total_records ?? 0
   const shortcuts: [string, string, () => void][] = [
+    ...(canViewFunds
+      ? ([
+          [
+            '提现流水',
+            wdCount > 0 ? wdCount + ' 笔' : '资金管理',
+            () => navigate('/funds'),
+          ],
+        ] as [string, string, () => void][])
+      : []),
     ['流量漏斗', '成交归因', () => go('funnel')],
     ['增长机会', opportunities(r).length + ' 款', () => go('products', undefined, 1)],
     ['百人未成交', highTraffic(r).length + ' 款', () => go('products', undefined, 2)],
@@ -319,7 +529,11 @@ export default function Dashboard() {
       <div className="screenRow responseRow">
         <Ads />
         <Returns />
-        <Matrix />
+        <FundsTile
+          canViewFunds={canViewFunds}
+          overview={fundsOverview}
+          withdrawals={fundsWithdrawals}
+        />
         <Work />
       </div>
       <div className="bottomStrip">

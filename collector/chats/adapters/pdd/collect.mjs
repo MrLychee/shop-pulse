@@ -108,30 +108,92 @@ async function selectDateOnPage(page, businessDay) {
   await dismissOverlay(page)
   const rangeInput = page.locator('input[placeholder*="开始时间"], input[class*="RPR_input_"]').first()
   if (await rangeInput.isVisible({ timeout: 2000 }).catch(() => false)) {
-    const current = await rangeInput.inputValue().catch(() => '')
     const expected = `${businessDay} ~ ${businessDay}`
-    if (current.trim() === expected) return true
+    const current = (await rangeInput.inputValue().catch(() => '')).trim()
+    if (current === expected) return true
 
+    const targetMonthLabel = `${Number(businessDay.slice(5, 7))}月`
     const dayNum = String(Number(businessDay.slice(-2)))
-    const cells = page.locator('td[class*="RPR_tdDay_"]:not([class*="RPR_disabled_"])').filter({
-      hasText: new RegExp(`^\\s*${dayNum}\\s*$`),
-    })
-    if ((await cells.count()) === 0) {
+
+    // Ensure the Beast RangePicker dropdown is open
+    if ((await page.locator('td[class*="RPR_tdDay_"]').count()) === 0) {
       await rangeInput.click({ force: true })
       await sleepJitter(350, 550)
     }
 
-    const cellCount = await cells.count()
-    if (cellCount >= 1) {
-      const target = cells.nth(cellCount - 1)
-      await target.click()
-      await sleepJitter(200, 350)
-      await target.click()
-      await sleepJitter(300, 500)
-      const after = await rangeInput.inputValue().catch(() => '')
-      if (after.trim() === expected || after.includes(businessDay)) return true
+    // Pick the exact cell inside the target month panel (excludes out-of-month & disabled cells)
+    // and fall back to prev-month navigation if target month is not currently rendered.
+    let picked = false
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const targetIdx = await page.evaluate(
+        ({ monthLabel, dayStr }) => {
+          const allTds = Array.from(document.querySelectorAll('td[class*="RPR_tdDay_"]'))
+          if (!allTds.length) return -1
+          // Locate each calendar table and pair it with its month header text
+          const tables = Array.from(document.querySelectorAll('table')).filter((t) =>
+            t.querySelector('td[class*="RPR_tdDay_"]'),
+          )
+          for (const tbl of tables) {
+            let panel = tbl.parentElement
+            let matchedMonth = false
+            for (let up = 0; up < 4 && panel; up += 1) {
+              const hdrText = (panel.innerText || '').slice(0, 80)
+              if (hdrText.includes(monthLabel)) {
+                matchedMonth = true
+                break
+              }
+              panel = panel.parentElement
+            }
+            if (!matchedMonth && tables.length > 1) continue
+            const cell = Array.from(tbl.querySelectorAll('td[class*="RPR_tdDay_"]')).find((td) => {
+              const cls = String(td.className || '')
+              if (/RPR_disabled_|RPR_outOfMonth_/.test(cls)) return false
+              return (td.innerText || '').trim() === dayStr
+            })
+            if (cell) return allTds.indexOf(cell)
+          }
+          return -1
+        },
+        { monthLabel: targetMonthLabel, dayStr: dayNum },
+      )
+
+      if (targetIdx >= 0) {
+        const target = page.locator('td[class*="RPR_tdDay_"]').nth(targetIdx)
+        await target.click()
+        await sleepJitter(240, 420)
+        await target.click()
+        await sleepJitter(300, 500)
+        picked = true
+        break
+      }
+
+      // Click previous-month icon inside the picker popover if target month is earlier
+      const prevBtn = page
+        .locator('[class*="PP_dropdown_"] [data-testid="beast-core-icon-left"], [class*="RPR_"] [class*="prev"], [class*="PP_dropdown_"] i[class*="left"]')
+        .first()
+      if (await prevBtn.isVisible({ timeout: 500 }).catch(() => false)) {
+        await prevBtn.click().catch(() => {})
+        await sleepJitter(300, 500)
+      } else {
+        break
+      }
     }
-    return false
+
+    if (!picked) return false
+
+    // PDD Beast RangePicker REQUIRES clicking its primary "确认" button; otherwise
+    // clicking "查询" outside the dropdown cancels the selection and reverts to the 7-day default!
+    const confirmBtn = page
+      .locator('[class*="PP_dropdown_"] button, [class*="PT_dropdown_"] button')
+      .filter({ hasText: /^\s*(确认|确定)\s*$/ })
+      .first()
+    if (await confirmBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+      await confirmBtn.click()
+      await sleepJitter(350, 550)
+    }
+
+    const after = (await rangeInput.inputValue().catch(() => '')).trim()
+    return after === expected
   }
 
   const inputs = page.locator('input[placeholder*="开始日期"], input[placeholder*="日期"], .ant-picker-input input, .beast-datepicker-input')
@@ -152,6 +214,20 @@ async function selectDateOnPage(page, businessDay) {
     return vals.join(' ')
   })
   return rangeText.includes(businessDay)
+}
+
+async function readPddTotalPages(page) {
+  return await page
+    .evaluate(() => {
+      const pager = document.querySelector('li[class*="PGT_simplePager_"]')
+      const title = pager?.getAttribute('title') || ''
+      const m1 = title.match(/\d+\s*\/\s*(\d+)/)
+      if (m1) return Number(m1[1]) || 1
+      const txt = (pager?.innerText || '').trim()
+      const m2 = txt.match(/[\/／]\s*(\d+)/)
+      return m2 ? Number(m2[1]) || 1 : 1
+    })
+    .catch(() => 1)
 }
 
 async function main() {
@@ -186,9 +262,16 @@ async function main() {
       await page.goto(HOME_URL, { waitUntil: 'domcontentloaded', timeout: 30000 })
     } else if (!page.url().includes('mms-chat/search')) {
       await page.goto(HOME_URL, { waitUntil: 'domcontentloaded', timeout: 30000 })
+    } else {
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {})
     }
-    await sleepJitter(1200, 1800)
+    await sleepJitter(1400, 2000)
 
+    if (looksLikeLogin(page.url()) && !page.url().includes('mms-chat')) {
+      // First try navigating once again in case cookies are still valid
+      await page.goto(HOME_URL, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {})
+      await sleepJitter(1400, 2000)
+    }
     if (looksLikeLogin(page.url()) && !page.url().includes('mms-chat')) {
       await attemptPlaywrightLogin(page, 'pdd', credentials, { targetUrl: HOME_URL })
     }
@@ -209,16 +292,16 @@ async function main() {
       throw new Error(`拼多多页面未能切换到日期 ${businessDay}，请确认该日期在平台保留期内`)
     }
 
-    const [listRes] = await Promise.all([
+    const [firstListRes] = await Promise.all([
       page.waitForResponse((res) => res.url().includes(CONVERSATION_PATH), { timeout: 30000 }),
       page.getByRole('button', { name: '查询' }).click(),
     ])
-    const listPayload = await listRes.json().catch(() => ({}))
-    const listResult = listPayload?.result || listPayload?.data || listPayload || {}
-    const conversations = Array.isArray(listResult.convUsers) ? listResult.convUsers : []
-    manifest.source_conversation_count = conversations.length
+    let listPayload = await firstListRes.json().catch(() => ({}))
+    let listResult = listPayload?.result || listPayload?.data || listPayload || {}
+    let conversations = Array.isArray(listResult.convUsers) ? listResult.convUsers : []
 
     if (conversations.length === 0) {
+      manifest.source_conversation_count = 0
       manifest.status = 'empty_unverified'
       manifest.incomplete_reason = '拼多多查询返回零会话，建议人工核对日期与登录态'
       saveManifest(outputDir, manifest)
@@ -227,57 +310,93 @@ async function main() {
       return
     }
 
-    const rows = page.locator('div.user-item')
+    await sleepJitter(300, 500)
+    const totalPages = Math.min(40, Math.max(1, await readPddTotalPages(page)))
+    const pageSize = conversations.length || 25
+    const seenConvIds = new Set()
     let processedInBatch = 0
     let addedMessages = 0
-    let remaining = 0
+    let hasMorePending = false
+    let pageIdx = 1
 
-    for (let i = 0; i < conversations.length; i += 1) {
-      const conv = conversations[i]
-      const convId = String(pick(conv, 'convId', 'conversationId', 'uid', 'id')).trim()
-      if (!convId || completedSet.has(convId)) continue
-      if (processedInBatch >= batchSize) {
-        remaining += 1
-        continue
+    while (pageIdx <= totalPages) {
+      const rows = page.locator('div.user-item')
+      for (let i = 0; i < conversations.length; i += 1) {
+        const conv = conversations[i]
+        const convId = String(pick(conv, 'convId', 'conversationId', 'uid', 'id')).trim()
+        if (!convId) continue
+        seenConvIds.add(convId)
+        if (completedSet.has(convId)) continue
+        if (processedInBatch >= batchSize) {
+          hasMorePending = true
+          break
+        }
+
+        if (i >= (await rows.count())) {
+          throw new Error('拼多多页面会话列表行数与接口结果不一致，请刷新重试')
+        }
+
+        const [msgRes] = await Promise.all([
+          page.waitForResponse((res) => res.url().includes(MESSAGE_PATH), { timeout: 30000 }),
+          rows.nth(i).click(),
+        ])
+        const msgPayload = await msgRes.json().catch(() => ({}))
+        const msgResult = msgPayload?.result || msgPayload?.data || msgPayload || {}
+        const contentList = Array.isArray(msgResult.contentList) ? msgResult.contentList : []
+        const userInfo = msgResult.userInfo && typeof msgResult.userInfo === 'object' ? msgResult.userInfo : {}
+
+        const normalized = contentList
+          .filter((m) => m && typeof m === 'object')
+          .map((m) => normalizePddMessage(m, conv, userInfo, shopConfig.name))
+          .filter((m) => m.conversation_id && m.msg_id && m.content)
+
+        addedMessages += appendUniqueMessages(outputDir, normalized, seenKeys)
+        completedSet.add(convId)
+        processedInBatch += 1
+
+        manifest.completed_cids = Array.from(completedSet)
+        manifest.message_count = seenKeys.size
+        saveManifest(outputDir, manifest)
+
+        if (processedInBatch < batchSize && i < conversations.length - 1) {
+          await sleepJitter(1800, 3200)
+        }
       }
 
-      if (i >= (await rows.count())) {
-        throw new Error('拼多多页面会话列表行数与接口结果不一致，请刷新重试')
+      if (hasMorePending) break
+
+      // Advance to the next page when Beast pagination next button is enabled
+      const nextBtn = page
+        .locator('li[data-testid="beast-core-pagination-next"]:not([class*="PGT_disabled_"])')
+        .first()
+      if (pageIdx >= totalPages || !(await nextBtn.isVisible({ timeout: 800 }).catch(() => false))) {
+        break
       }
 
-      const [msgRes] = await Promise.all([
-        page.waitForResponse((res) => res.url().includes(MESSAGE_PATH), { timeout: 30000 }),
-        rows.nth(i).click(),
+      await sleepJitter(1400, 2400)
+      const [nextListRes] = await Promise.all([
+        page.waitForResponse((res) => res.url().includes(CONVERSATION_PATH), { timeout: 30000 }),
+        nextBtn.click(),
       ])
-      const msgPayload = await msgRes.json().catch(() => ({}))
-      const msgResult = msgPayload?.result || msgPayload?.data || msgPayload || {}
-      const contentList = Array.isArray(msgResult.contentList) ? msgResult.contentList : []
-      const userInfo = msgResult.userInfo && typeof msgResult.userInfo === 'object' ? msgResult.userInfo : {}
-
-      const normalized = contentList
-        .filter((m) => m && typeof m === 'object')
-        .map((m) => normalizePddMessage(m, conv, userInfo, shopConfig.name))
-        .filter((m) => m.conversation_id && m.msg_id && m.content)
-
-      addedMessages += appendUniqueMessages(outputDir, normalized, seenKeys)
-      completedSet.add(convId)
-      processedInBatch += 1
-
-      manifest.completed_cids = Array.from(completedSet)
-      manifest.message_count = seenKeys.size
-      saveManifest(outputDir, manifest)
-
-      if (processedInBatch < batchSize && i < conversations.length - 1) {
-        await sleepJitter(2000, 3500)
-      }
+      listPayload = await nextListRes.json().catch(() => ({}))
+      listResult = listPayload?.result || listPayload?.data || listPayload || {}
+      conversations = Array.isArray(listResult.convUsers) ? listResult.convUsers : []
+      if (conversations.length === 0) break
+      pageIdx += 1
+      await sleepJitter(350, 600)
     }
 
-    manifest.status = remaining > 0 ? 'partial' : 'completed'
-    manifest.incomplete_reason = remaining > 0 ? `分批采集中，剩余约 ${remaining} 通待下轮续采` : ''
+    const totalCount = hasMorePending
+      ? Math.max(seenConvIds.size, Math.max(completedSet.size, (totalPages - 1) * pageSize + 1))
+      : Math.max(seenConvIds.size, completedSet.size)
+    const remaining = hasMorePending ? Math.max(1, totalCount - completedSet.size) : 0
+    manifest.source_conversation_count = totalCount
+    manifest.status = hasMorePending ? 'partial' : 'completed'
+    manifest.incomplete_reason = hasMorePending ? `分批采集中，剩余约 ${remaining} 通待下轮续采` : ''
     saveManifest(outputDir, manifest)
     writeSummary(outputDir, {
       status: manifest.status,
-      source_conversation_count: conversations.length,
+      source_conversation_count: totalCount,
       completed_conversations: completedSet.size,
       remaining_conversations: remaining,
       message_count: seenKeys.size,

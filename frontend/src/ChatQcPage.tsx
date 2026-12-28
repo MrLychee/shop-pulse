@@ -275,18 +275,27 @@ export default function ChatQcPage() {
   const writable = !user || effectiveAppRole(user, 'shop_monitor') !== 'viewer'
   const [params] = useSearchParams()
   const requestedDay = params.get('day') || ''
+  const requestedShop = params.get('shop') || ''
+  const requestedRisk = params.get('risk') || ''
+  const validRisk = ['high', 'P0', 'P1', 'P2'].includes(requestedRisk) ? requestedRisk : ''
+  const requestedOnlyRisk = params.get('only_risk') === '1'
+  const requestedQ = params.get('q') || ''
   const [day, setDay] = useState(/^\d{4}-\d{2}-\d{2}$/.test(requestedDay) ? requestedDay : '')
-  const [shopKey, setShopKey] = useState(params.get('shop') || '')
-  const [filter, setFilter] = useState(ALL)
+  const [shopKey, setShopKey] = useState(requestedShop)
+  const [filter, setFilter] = useState(() => ({
+    ...ALL,
+    riskLevel: validRisk,
+    onlyRisk: Boolean(validRisk || requestedOnlyRisk),
+  }))
   const { riskLevel, reviewStatus, activeTag, onlyRisk } = filter
   const [chartTopTab, setChartTopTab] = useState<'ring' | 'tags'>('ring')
   const [rankMode, setRankMode] = useState<'agent' | 'shop'>('agent')
   const [stats, setStats] = useState(false)
-  const [search, setSearch] = useState('')
-  const [query, setQuery] = useState('')
+  const [search, setSearch] = useState(requestedQ)
+  const [query, setQuery] = useState(requestedQ.trim())
   const [page, setPage] = useState(0)
   const [pageSize, setPageSize] = useState(rowsPerPage)
-  const firstScope = useRef(!day)
+  const firstScope = useRef(!day && !requestedQ && !validRisk && !requestedShop)
   const [revision, refresh] = useReducer((x) => x + 1, 0)
   const [overview, setOverview] = useState<ChatOverview | null>(null)
   const [issues, setIssues] = useState<ChatIssueItem[]>([])

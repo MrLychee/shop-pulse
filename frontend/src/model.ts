@@ -119,6 +119,13 @@ export interface Issue {
   id: string
   version: number
   shop: number
+  shop_key?: string
+  anomaly_id?: string
+  action_ref?: string
+  review_text?: string
+  review_at?: string
+  review_product?: string
+  collected_at?: string
   label: string
   type: string
   why: string
@@ -241,7 +248,26 @@ export const streaks = (r: Report) =>
     .filter((v) => v.days >= 3)
     .sort((a, b) => b.days - a.days)
 export const roll = (s: Shop) => s.change ?? null
-export const short = (g: { id: string; title: string }) => g.title.slice(0, 12)
+const names: Record<string, string> = {
+  '959452470488': '旅行折叠水盆',
+  '969182384664': '新生儿折叠浴盆',
+  '993304917004': '双人折叠浴缸',
+  '992058663248': '成人折叠泡澡桶',
+  '1030339002714': '自动充气成人泡澡桶',
+  '1013486867135': '老人防滑折叠浴桶',
+  '1024879371846': '靠背折叠浴桶',
+  '1032576685176': '加厚防滑折叠浴桶',
+  '1022530009654': '可折叠婴儿游泳桶',
+  '556752430058': '成人加厚保温泡澡桶',
+  '952154785365': '老人防滑洗澡盆',
+  '807850749422': '便携折叠泡脚桶',
+  '1017017749085': '自动充气泡澡桶',
+  '970933595698': '折叠婴儿洗澡盆',
+  '1028387687128': '家用折叠浴缸',
+  '651580325087': '儿童折叠游泳桶',
+  '1012500665565': '老人防滑泡澡桶',
+}
+export const short = (g: { id: string; title: string }) => names[g.id] || g.title.slice(0, 12)
 export function signals(g: Item) {
   const rising = (a?: number[]) => a && a.length >= 3 && a[2] > a[1] && a[1] > a[0]
   const hits: string[] = []
@@ -253,18 +279,19 @@ export function signals(g: Item) {
     g.spend <= g.value * 0.15
   )
     hits.push('流量增且低投入')
-  if (g.cr != null && g.s.shopRate != null && g.cr / 100 >= g.s.shopRate * 1.15)
+  const effCr = g.cr != null ? g.cr / 100 : g.uv >= 30 && g.qty > 0 ? g.qty / g.uv : null
+  if (effCr != null && g.s.shopRate != null && g.s.shopRate > 0 && effCr >= g.s.shopRate * 1.15)
     hits.push('转化高于店均')
   if (rising(g.carts) || rising(Array.isArray(g.collect) ? g.collect : undefined))
     hits.push('加购或收藏连增')
   if (rising(g.organic)) hits.push('自然成交连增')
   if (
     g.spend &&
-    Number(g.adNet) / g.spend >= 2 &&
-    g.spend < g.value * 0.25 &&
-    Number(g.stock) > g.qty * 2
+    Number(g.adNet) / g.spend >= 2.5 &&
+    g.spend <= g.value * 0.25 &&
+    (g.stock == null || Number(g.stock) > g.qty * 2)
   )
-    hits.push('有放量空间')
+    hits.push('高投产可放量')
   const risk =
     g.paidRefund == null || !g.rated
       ? null
@@ -272,12 +299,12 @@ export function signals(g: Item) {
   return {
     hits,
     risk,
-    ready: hits.length >= 2 && risk === true && g.kind === '访客数' && g.uv >= 30 && g.value >= 100,
+    ready: hits.length >= 2 && risk !== false && g.uv >= 30 && g.value >= 100,
   }
 }
 export const opportunities = (r: Report) =>
   items(r)
-    .filter((g) => g.kind === '访客数' && g.value >= 100 && g.uv >= 30)
+    .filter((g) => g.value >= 100 && g.uv >= 30)
     .map((g) => ({ ...g, ...signals(g) }))
     .filter((g) => g.hits.length && g.risk !== false)
     .sort(

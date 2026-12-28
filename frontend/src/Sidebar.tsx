@@ -6,8 +6,10 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   TrendingUp,
+  Wallet,
 } from 'lucide-react'
 import { Link } from 'react-router-dom'
+import { useAuth } from './auth'
 import { industryPages, sections, toPage, sectionOf, type Filters } from './routes'
 import './sidebar.css'
 
@@ -96,8 +98,13 @@ export function Sidebar({
   type: string
   industryView?: string
 }) {
+  const { config: authConfig, user: authUser } = useAuth()
   const isIndustry = type === 'industry'
-  const current = isIndustry ? '/industry' : (sectionOf(type)?.path ?? '/')
+  const current = isIndustry
+    ? '/industry'
+    : type === 'funds'
+      ? '/funds'
+      : (sectionOf(type)?.path ?? '/')
   function entry(to: string, label: string, Icon: typeof MonitorDot, selected: boolean) {
     return (
       <div key={to} className={'navLine' + (selected ? ' selected' : '')}>
@@ -133,6 +140,8 @@ export function Sidebar({
         active={!isIndustry && current !== '/data'}
       >
         {sections.filter((s) => s.path !== '/data').map(shopLink)}
+        {(!authConfig?.auth_enabled || authUser?.role === 'admin') &&
+          entry('/funds', '资金管理', Wallet, current === '/funds')}
       </NavGroup>
       <NavGroup
         id="industrySections"

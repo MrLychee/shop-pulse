@@ -9,7 +9,10 @@
 
 import { setTimeout as delay } from 'node:timers/promises'
 
-const RISK_URL_RE = /(?:captcha|punish|baxia|waf_verify|sec_check|antispam|verify_slide|risk_verify)/i
+// Exclude passive preloaded SDK assets containing "nocaptcha" (e.g. ByteDance's
+// /obj/rc-verifycenter/rmc-nocaptcha/*/index.html) while still halting immediately on
+// real captcha/punish/baxia/slider/waf endpoints.
+const RISK_URL_RE = /(?:(?<!no)captcha|punish|baxia|waf_verify|sec_check|antispam|verify_slide|risk_verify)/i
 
 export function humanWait(minMs = 1800, maxMs = 3400) {
   const lo = Math.max(200, Number(minMs) || 1500)
@@ -46,7 +49,7 @@ export class CdpNetworkTap {
         return
       }
       if ((type === 'XHR' || type === 'Fetch' || type === 'Document') && RISK_URL_RE.test(url)) {
-        this._riskSignal = { status, url: url.split('?')[0], reason: '触发平台风控/验证接口', at: Date.now() }
+        this._riskSignal = { status, url: url.split('?')[0], reason: '触发平台风控/验证接口 (' + url.split('?')[0].slice(-60) + ')', at: Date.now() }
         return
       }
 

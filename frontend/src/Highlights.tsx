@@ -26,7 +26,10 @@ export function Metrics() {
   const { r, show } = useDash(),
     m = r.summary,
     n = r.shops.length,
-    dayLabel = r.day === yesterday ? '昨日' : '当日'
+    dayLabel = r.day === yesterday ? '昨日' : '当日',
+    hasPdd = r.shops.some((s) => s.p === '拼多多'),
+    pddOnly = n > 0 && r.shops.every((s) => s.p === '拼多多'),
+    zeroAdCount = r.shops.filter((s) => s.ad === 0).length
   const rows: [string, string, string, View, boolean?][] = [
     [dayLabel + ' GMV', cash(m.sales), m.active + ' / ' + n + ' 家有数据', { type: 'profit' }],
     [
@@ -36,7 +39,7 @@ export function Metrics() {
       { type: 'stores' },
     ],
     [
-      m.paidCount === n ? '支付日净额' : '支付日净额小计',
+      m.paidCount === n ? (hasPdd ? '净成交额' : '支付日净额') : '支付日净额小计',
       cash(m.net),
       m.paidCount + ' / ' + n + ' 家 · 查看利润',
       { type: 'profit' },
@@ -47,11 +50,22 @@ export function Metrics() {
       r.shops.filter((s) => s.ad != null).length + ' / ' + n + ' 家有数据',
       { type: 'ads' },
     ],
-    ['整体 ROI', fmt(m.roi), m.adCount + ' 家 · 推广归因', { type: 'ads' }],
     [
-      '支付日退款率',
+      '整体 ROI',
+      fmt(m.roi),
+      zeroAdCount > 0
+        ? m.adCount + ' 家有投放 · ' + zeroAdCount + ' 家零花费'
+        : m.adCount + ' 家 · 推广归因',
+      { type: 'ads' },
+    ],
+    [
+      pddOnly ? '成功退款率' : hasPdd && m.paidCount === n ? '综合退款率' : '支付日退款率',
       pct(m.refundRate),
-      m.paidCount + ' / ' + n + ' 家可比 · 金额',
+      m.paidCount +
+        ' / ' +
+        n +
+        ' 家' +
+        (pddOnly ? ' · 按退款日' : hasPdd ? ' · 拼多多按退款日' : '可比 · 金额'),
       { type: 'refund', tab: 1 },
     ],
     [
@@ -196,10 +210,28 @@ export function Reviews() {
     </Tile>
   )
 }
+const isHundredScore = (s: Shop) =>
+  s.p === '抖音' ||
+  /\/\s*100/.test(s.score || '') ||
+  (s.curve?.some((v) => v > 10) ?? false)
 export const changed = (r: Report) =>
   r.shops
-    .filter((x) => x.delta != null && x.delta !== 0)
-    .sort((a, b) => a.delta! / (a.p === '抖音' ? 100 : 5) - b.delta! / (b.p === '抖音' ? 100 : 5))
+    .filter((x) => {
+      if (x.delta == null || x.delta === 0) return false
+      return Math.abs(x.delta) <= (isHundredScore(x) ? 20 : 2)
+    })
+    .map((x) =>
+      x.scoreItems
+        ? {
+            ...x,
+            scoreItems: x.scoreItems.filter((item) => {
+              const hundred = isHundredScore(x) || item.series.some((v) => v > 10)
+              return Math.abs(item.delta) <= (hundred ? 20 : 2)
+            }),
+          }
+        : x,
+    )
+    .sort((a, b) => a.delta! / (isHundredScore(a) ? 100 : 5) - b.delta! / (isHundredScore(b) ? 100 : 5))
 export function Scores() {
   const { r, go } = useDash(),
     list = changed(r)

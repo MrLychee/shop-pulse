@@ -260,3 +260,42 @@ def test_daily_t1_batch_runs_shops_then_chats_once_per_day(tmp_path: Path):
         assert eng._maybe_run_daily_if_due(datetime(2026, 12, 24, 14, 0, tzinfo=tz)) is False
         assert eng._maybe_run_daily_if_due(datetime(2026, 12, 25, 8, 0, tzinfo=tz)) is True
         assert order == ["shop:pdd:1", "chat:pdd:1", "shop:pdd:1", "chat:pdd:1"]
+
+
+def test_bit_keyword_scheduler_requires_opt_in_and_excludes_mobile(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from collector.scheduler import CollectorEngine
+
+    cfg_path = tmp_path / "config.json"
+    cfg = CollectorConfig()
+    cfg.industry.channels["淘天"].enabled = True
+    cfg.mobile_industry.enabled = True
+    calls = []
+    save_config(cfg_path, cfg)
+    engine = CollectorEngine(
+        config_path=cfg_path,
+        secrets_path=tmp_path / "no_secrets.json",
+        runtime_dir=tmp_path / "runtime",
+        industry_executor=lambda **kw: calls.append(kw) or {"ok": True},
+    )
+    t = datetime(2026, 12, 28, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    engine.last_heartbeat_ok = True
+    engine.server_industry_enabled = True
+    assert not engine._maybe_run_bit_keywords(t)
+    cfg.bit_keyword_schedule = True
+    save_config(cfg_path, cfg)
+    assert not engine._maybe_run_bit_keywords(t)
+    cfg.mobile_industry.enabled = False
+    save_config(cfg_path, cfg)
+    assert not engine._maybe_run_bit_keywords(t.replace(hour=9))
+    engine.server_industry_enabled = False
+    assert not engine._maybe_run_bit_keywords(t)
+    engine.server_industry_enabled = True
+    engine.last_heartbeat_ok = False
+    assert not engine._maybe_run_bit_keywords(t)
+    engine.last_heartbeat_ok = True
+    assert engine._maybe_run_bit_keywords(t)
+    assert not engine._maybe_run_bit_keywords(t)
+    assert calls == [{"manual": False}]

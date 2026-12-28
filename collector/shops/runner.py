@@ -79,6 +79,8 @@ class ShopRunner:
                 "shop_key": shop.shop_key,
                 "state": "待人工验证" if snap.get("state") == "needs_manual_verify" else "待登录",
                 "uploaded": False,
+                "skipped": True,
+                "cached_hold": True,
                 "message": msg,
             }
 

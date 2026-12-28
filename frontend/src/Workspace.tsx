@@ -6,8 +6,9 @@ import { sections, toPage, PageContext, type Filters } from './routes'
 import { useDash, Logo } from './ui'
 import { Chart, Trend, colors } from './Charts'
 import Details from './Details'
-import { adSet, adStores, refundProducts } from './Dashboard'
+import { adSet, adStores, priorRoi, refundProducts, shopRefundAnomalies } from './Dashboard'
 import { changed, storeOrder } from './Highlights'
+import InsightPanel, { INSIGHT_MODULE_BY_PATH } from './InsightPanel'
 import {
   items,
   trends,
@@ -97,6 +98,7 @@ function analysis(path: string, r: Report, v: View): Analysis {
             : []
         })
         .sort((a, b) => b.value - a.value)
+      const hasScoreDelta = shops.some((s) => s.delta != null)
       return {
         facts: [
           ['确认差评', fmt(m.bad, 0), target('reviews', 0, demo ? '全部' : '确认差评'), !!m.bad],
@@ -104,8 +106,8 @@ function analysis(path: string, r: Report, v: View): Analysis {
           demo
             ? ['差评待跟进', waiting.length, target('reviews', 0, '待跟进')]
             : ['星级待核', m.unknown, target('reviews', 0, '星级待核')],
-          ['评分下降', demo ? down.length + ' 家' : '—', target('scores', 2), !!down.length],
-          ['评分上升', demo ? up.length + ' 家' : '—', target('scores', 1)],
+          ['评分下降', hasScoreDelta ? down.length + ' 家' : '—', target('scores', 2), !!down.length],
+          ['评分上升', hasScoreDelta ? up.length + ' 家' : '—', target('scores', 1)],
         ],
         distribution: scores ? '评分下滑涉及的分项' : demo ? '差评原因分布' : '主评星级分布',
         series: scores
@@ -123,14 +125,20 @@ function analysis(path: string, r: Report, v: View): Analysis {
     }
     case '/stores': {
       const declines = storeOrder(r, 2),
-        growth = storeOrder(r, 1)
+        growth = storeOrder(r, 1),
+        hasSalesBefore = shops.some((s) => s.before != null)
       return {
         facts: [
           ['成交金额', cash(m.sales), target('stores')],
           ['成交订单', fmt(m.orders, 0)],
           ['支付日净额', cash(m.net), target('profit')],
-          ['成交增长', demo ? growth.length + ' 家' : '—', target('stores', 1)],
-          ['成交下降', demo ? declines.length + ' 家' : '—', target('stores', 2), !!declines.length],
+          ['成交增长', hasSalesBefore ? growth.length + ' 家' : '—', target('stores', 1)],
+          [
+            '成交下降',
+            hasSalesBefore ? declines.length + ' 家' : '—',
+            target('stores', 2),
+            !!declines.length,
+          ],
         ],
         distribution: '各平台成交占比',
         series: byPlatform('sales'),
@@ -159,12 +167,13 @@ function analysis(path: string, r: Report, v: View): Analysis {
         goods.map((x) => x.s.p),
         'platform',
       )
+      const showDrops = drops.length > 0 || demo
       return {
         facts: [
           ['商品总数', goods.length, target('products', 4)],
           [
-            demo ? '可比下滑' : '基数待核',
-            demo ? drops.length : checks.length,
+            showDrops ? '可比下滑' : '基数待核',
+            showDrops ? drops.length : checks.length,
             target('products', 0),
             true,
           ],
@@ -197,7 +206,11 @@ function analysis(path: string, r: Report, v: View): Analysis {
     }
     case '/ads': {
       const waste = adSet(r, 2),
-        expense = total(waste.map((x) => x.cost))
+        expense = total(waste.map((x) => x.cost)),
+        hasRoiHistory = shops.some(
+          (s) => Number(s.ad) > 0 && s.results?.roi != null && priorRoi(s) != null,
+        ),
+        roiDrops = adStores(r, 3)
       return {
         facts: [
           ['推广消耗', cash(m.ad), target('ads')],
@@ -208,7 +221,7 @@ function analysis(path: string, r: Report, v: View): Analysis {
             cash(expense ?? (r.shops.some((s) => s.adDetail?.length) ? 0 : null)),
             target('ads', 2),
           ],
-          ['ROI 下滑', demo ? adStores(r, 3).length + ' 家' : '—', target('ads', 3)],
+          ['ROI 下滑', hasRoiHistory ? roiDrops.length + ' 家' : '—', target('ads', 3)],
         ],
         distribution: '推广消耗占比',
         series: byPlatform('ad'),
@@ -227,6 +240,8 @@ function analysis(path: string, r: Report, v: View): Analysis {
     case '/refunds': {
       const reasons = reasonList(r),
         products = refundProducts(r, 3),
+        shopAnoms = shopRefundAnomalies(r),
+        anomCount = products.length || shopAnoms.length,
         refunds = shops.filter((s) => s.refund != null).sort((a, b) => b.refund! - a.refund!)
       return {
         facts: [
@@ -238,7 +253,12 @@ function analysis(path: string, r: Report, v: View): Analysis {
             pct(ratio(total(refunds.slice(0, 3).map((x) => x.refund)), m.refund)),
             target('refund', 1),
           ],
-          ['退款率异动', demo ? products.length + ' 款' : '—', target('refund', 3), !!products.length],
+          [
+            '退款率异动',
+            anomCount + ' ' + (products.length ? '款' : '家'),
+            target('refund', 3),
+            anomCount > 0,
+          ],
         ],
         distribution: reasons.length ? '原因占比 · 按退款金额' : '平台退款占比',
         series: reasons.length
@@ -315,16 +335,14 @@ function analysis(path: string, r: Report, v: View): Analysis {
 
 export function PageTabs({ type, filters }: { type: string; filters: Filters }) {
   const section = sections.find((x) => Object.hasOwn(x.tabs, type))
-  if (
-    !section ||
-    section.path === '/' ||
-    section.path === '/data' ||
-    Object.keys(section.tabs).length === 1
+  if (!section || section.path === '/' || section.path === '/data') return null
+  const entries = Object.entries(section.tabs).filter(
+    ([k]) => !(filters.mode === 'real' && k === 'matrix'),
   )
-    return null
+  if (entries.length <= 1) return null
   return (
     <nav className="moduleTabs primaryTabs" aria-label="专题视图">
-      {Object.entries(section.tabs).map(([k, label]) => (
+      {entries.map(([k, label]) => (
         <Link key={k} aria-current={type === k ? 'page' : undefined} to={toPage({ type: k }, filters)}>
           {label}
         </Link>
@@ -337,7 +355,7 @@ function Highlights({ a, view, open }: { a: Analysis; view: View; open: (v?: Vie
   const { r } = useDash()
   const sum = a.series.reduce((t, x) => t + x.value, 0)
   const trend = trends(r, 0, 7)
-  const stores = view.type === 'stores' && r.mode === 'demo' && trend.series.length > 0
+  const stores = view.type === 'stores' && trend.series.length > 0
   const wheel = view.type === 'reviews' || view.type === 'products'
   const ads = view.type === 'ads',
     refund = view.type === 'refund'
@@ -526,8 +544,10 @@ export default function Workspace({
     const shelf = ['reviews', 'scores', 'stores', 'products', 'ads', 'refund', 'queue'].includes(
       view.type,
     )
+    const moduleKey = INSIGHT_MODULE_BY_PATH[section.path]
     return (
       <div className={'workspace suite ' + (shelf ? 'hasShelf' : 'singleView')}>
+        {moduleKey && <InsightPanel module={moduleKey} open={open} />}
         {shelf && <Highlights a={a} view={view} open={open} />}
         <div className={'details detailPage type-' + view.type}>
           <Details v={view} />
@@ -621,15 +641,17 @@ export default function Workspace({
         </div>
         <div className="panel records">
           <div className="moduleTabs">
-            {tabs.map(([type, label]) => (
-              <Link
-                key={type}
-                aria-current={type === view.type ? 'page' : undefined}
-                to={toPage({ type }, filters)}
-              >
-                {label}
-              </Link>
-            ))}
+            {tabs
+              .filter(([type]) => type !== 'matrix' || families(r).length > 0)
+              .map(([type, label]) => (
+                <Link
+                  key={type}
+                  aria-current={type === view.type ? 'page' : undefined}
+                  to={toPage({ type }, filters)}
+                >
+                  {label}
+                </Link>
+              ))}
             <div className="spacer" />
           </div>
           <div className={'details detailPage type-' + view.type}>

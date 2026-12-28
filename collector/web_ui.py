@@ -232,7 +232,9 @@ def create_console_server(
                 if "bit_api_url" in body and str(body["bit_api_url"]).strip():
                     cfg.bit_api_url = str(body["bit_api_url"]).strip().rstrip("/")
                 if "industry_enabled" in body:
-                    cfg.industry_enabled = bool(body["industry_enabled"])
+                    cfg.industry.enabled = bool(body["industry_enabled"])
+                if "bit_keyword_schedule" in body:
+                    cfg.industry.bit_keyword_schedule = body["bit_keyword_schedule"] is True
                 chat_body = body.get("chat") or {}
                 if "enabled" in chat_body:
                     cfg.chat.enabled = bool(chat_body["enabled"])
@@ -540,13 +542,18 @@ def create_console_server(
                 reset_checkpoint = bool(body.get("reset_checkpoint", False))
 
                 def _bg_chat() -> None:
-                    engine.run_chats_once(
-                        day=day,
-                        shop_key=shop_key,
-                        force=force,
-                        reset_checkpoint=reset_checkpoint,
-                        manual=True,
-                    )
+                    for round_idx in range(6):
+                        res = engine.run_chats_once(
+                            day=day,
+                            shop_key=shop_key,
+                            force=force if round_idx == 0 else False,
+                            reset_checkpoint=reset_checkpoint if round_idx == 0 else False,
+                            manual=True,
+                        )
+                        if not res.get("has_partial") or engine._stop.is_set():
+                            break
+                        engine.log("info", f"客服聊天仍有分批剩余，8 秒后继续第 {round_idx + 2} 批续采")
+                        engine._stop.wait(8)
 
                 threading.Thread(target=_bg_chat, daemon=True, name="collector-manual-chat").start()
                 self._send_json(200, {"ok": True, "started": True})
@@ -588,11 +595,16 @@ def create_console_server(
                         manual=True,
                     )
                     if run_shops:
-                        engine.run_chats_once(
-                            shop_key=shop_key,
-                            force=force,
-                            manual=True,
-                        )
+                        for round_idx in range(6):
+                            res = engine.run_chats_once(
+                                shop_key=shop_key,
+                                force=force if round_idx == 0 else False,
+                                manual=True,
+                            )
+                            if not res.get("has_partial") or engine._stop.is_set():
+                                break
+                            engine.log("info", f"客服聊天仍有分批剩余，8 秒后继续第 {round_idx + 2} 批续采")
+                            engine._stop.wait(8)
 
                 threading.Thread(target=_bg, daemon=True, name="collector-manual-run").start()
                 self._send_json(200, {"ok": True, "started": True})

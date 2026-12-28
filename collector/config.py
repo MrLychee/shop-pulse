@@ -63,6 +63,7 @@ class IndustryChannelConfig:
 @dataclass
 class IndustryConfig:
     enabled: bool = True
+    bit_keyword_schedule: bool = False
     channels: dict[str, IndustryChannelConfig] = field(
         default_factory=lambda: {
             "淘天": IndustryChannelConfig(enabled=False, bit_seq=2, bit_name="天猫-01", credential_ref="industry_taotian"),
@@ -180,6 +181,26 @@ class CollectorConfig:
     chat: ChatConfig = field(default_factory=ChatConfig)
     shops: list[ShopConfig] = field(default_factory=list)
 
+    @property
+    def industry_enabled(self) -> bool:
+        return self.industry.enabled
+
+    @industry_enabled.setter
+    def industry_enabled(self, value: bool) -> None:
+        self.industry.enabled = bool(value)
+
+    @property
+    def bit_keyword_schedule(self) -> bool:
+        return self.industry.bit_keyword_schedule
+
+    @bit_keyword_schedule.setter
+    def bit_keyword_schedule(self, value: bool) -> None:
+        self.industry.bit_keyword_schedule = bool(value)
+
+    @property
+    def industry_channels(self) -> dict[str, IndustryChannelConfig]:
+        return self.industry.channels
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "node_id": self.node_id,
@@ -188,6 +209,7 @@ class CollectorConfig:
             "schedule": asdict(self.schedule),
             "industry": {
                 "enabled": self.industry.enabled,
+                "bit_keyword_schedule": self.industry.bit_keyword_schedule,
                 "channels": {k: asdict(v) for k, v in self.industry.channels.items()},
             },
             "mobile_industry": asdict(self.mobile_industry),
@@ -249,6 +271,7 @@ class CollectorConfig:
             )
         ind = IndustryConfig(
             enabled=bool(ind_raw.get("enabled", True)),
+            bit_keyword_schedule=ind_raw.get("bit_keyword_schedule") is True,
             channels=channels,
         )
         mob_raw = raw.get("mobile_industry") or {}

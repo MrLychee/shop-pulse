@@ -1,0 +1,263 @@
+"""Regression tests for BitBrowser human-paced auto-login, Tmall/PDD/Douyin fixes, and circuit breaker."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from pathlib import Path
+
+from collector.config import CollectorConfig, ShopConfig
+from collector.scheduler import CollectorEngine
+
+ROOT = Path(__file__).resolve().parents[2]
+BIT_LOGIN_MJS = ROOT / "collector" / "shops" / "bit_login.mjs"
+TMALL_COLLECT_MJS = ROOT / "collector" / "shops" / "adapters" / "tmall" / "collect.mjs"
+DOUYIN_COLLECT_MJS = ROOT / "collector" / "shops" / "adapters" / "douyin" / "collect.mjs"
+PDD_BROWSER_MJS = ROOT / "collector" / "shops" / "adapters" / "pdd" / "browser.mjs"
+CDP_NETWORK_MJS = ROOT / "collector" / "shops" / "cdp_network.mjs"
+CHAT_COMMON_MJS = ROOT / "collector" / "chats" / "adapters" / "common.mjs"
+PDD_CHAT_MJS = ROOT / "collector" / "chats" / "adapters" / "pdd" / "collect.mjs"
+
+
+def _run_node_attempt(script: str) -> dict:
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_js_syntax_valid():
+    for path in (
+        BIT_LOGIN_MJS,
+        TMALL_COLLECT_MJS,
+        DOUYIN_COLLECT_MJS,
+        PDD_BROWSER_MJS,
+        CDP_NETWORK_MJS,
+        CHAT_COMMON_MJS,
+        PDD_CHAT_MJS,
+    ):
+        proc = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
+        assert proc.returncode == 0, proc.stderr
+
+
+def test_cdp_network_ignores_passive_nocaptcha_sdk_but_halts_on_real_captcha():
+    script = f"""
+import {{ CdpNetworkTap }} from {json.dumps(CDP_NETWORK_MJS.as_uri())};
+const tap = new CdpNetworkTap(async () => ({{}}));
+tap.onEvent('Network.responseReceived', {{
+  requestId: '1',
+  type: 'Document',
+  response: {{
+    status: 200,
+    mimeType: 'text/html',
+    url: 'https://lf-c-flwb.bytetos.com/obj/rc-verifycenter/rmc-nocaptcha/1.0.0.54/index.html',
+  }},
+}});
+const afterNoCaptcha = tap.getRiskSignal();
+
+tap.onEvent('Network.responseReceived', {{
+  requestId: '2',
+  type: 'XHR',
+  response: {{
+    status: 200,
+    mimeType: 'application/json',
+    url: 'https://verify.snssdk.com/captcha/get?aid=123',
+  }},
+}});
+const afterRealCaptcha = tap.getRiskSignal();
+console.log(JSON.stringify({{ afterNoCaptcha, afterRealCaptcha }}));
+"""
+    res = _run_node_attempt(script)
+    assert res["afterNoCaptcha"] is None
+    assert res["afterRealCaptcha"] is not None
+    assert "风控/验证" in res["afterRealCaptcha"]["reason"]
+
+
+def test_tmall_login_url_regex_matches_loginmyseller():
+    src = TMALL_COLLECT_MJS.read_text(encoding="utf-8")
+    m = re.search(r"const LOGIN_URL_RE\s*=\s*/((?:\\/|[^/])+)/i", src)
+    assert m, "LOGIN_URL_RE should be defined in tmall/collect.mjs"
+    pattern = re.compile(m.group(1).replace(r"\/", "/"), re.IGNORECASE)
+
+    assert pattern.search("https://loginmyseller.taobao.com/?redirect_url=https%3A%2F%2Fmyseller.taobao.com%2F")
+    assert pattern.search("https://havanalogin.taobao.com/mini_login.htm")
+    assert pattern.search("https://login.taobao.com/member/login.jhtml")
+    assert pattern.search("https://passport.taobao.com/")
+    assert not pattern.search("https://myseller.taobao.com/home.htm/QnworkbenchHome/")
+    assert not pattern.search("https://sycm.taobao.com/portal/home.htm")
+    assert "c.auxData?.isDefault!==false" in src
+
+
+def _mock_eval_script(post_steps_js: str) -> str:
+    return f"""
+import {{ attemptPasswordLogin }} from {json.dumps(BIT_LOGIN_MJS.as_uri())};
+const events = [];
+const inputDriver = {{
+  async clickRect(rect) {{ events.push({{ op: 'click', x: rect.x, y: rect.y }}); }},
+  async pressBackspace() {{ events.push({{ op: 'backspace' }}); }},
+  async typeChar(ch) {{ events.push({{ op: 'char', ch }}); }},
+}};
+let postIdx = 0;
+const postSteps = {post_steps_js};
+const evalFn = async (fn, ...args) => {{
+  const src = fn.toString();
+  if (src.includes('hasPwdInput') && !src.includes('location.href')) {{
+    return {{ text: '扫码登录更便捷\\n密码登录短信登录\\n登录', hasPwdInput: true }};
+  }}
+  if (src.includes('userRect') && src.includes('passRect')) {{
+    return {{
+      found: true,
+      userRect: {{ x: 100, y: 200, width: 240, height: 36, valLen: 0 }},
+      passRect: {{ x: 100, y: 260, width: 240, height: 36, valLen: 0 }},
+    }};
+  }}
+  if (src.includes('agreeSelectors') && src.includes('!el.checked')) {{
+    return null;
+  }}
+  if (src.includes('submitTexts') && src.includes('scrollIntoView')) {{
+    return {{ x: 100, y: 330, width: 240, height: 42 }};
+  }}
+  if (src.includes('location.href')) {{
+    const step = postSteps[Math.min(postIdx, postSteps.length - 1)];
+    postIdx += 1;
+    if (step.throwError) throw new Error(step.throwError);
+    return step;
+  }}
+  return null;
+}};
+const res = await attemptPasswordLogin(
+  evalFn,
+  'tmall',
+  {{ account: 'seller:sub', password: 'secret' }},
+  {{ inputDriver, humanTiming: false, initialWaitMs: 5, postSubmitIntervalMs: 5, postSubmitTimeoutMs: 200 }}
+);
+console.log(JSON.stringify({{ ...res, events, postIdx }}));
+"""
+
+
+def test_human_paced_typing_and_slow_taobao_redirect():
+    script = _mock_eval_script(
+        """[
+          {
+            url: 'https://havanalogin.taobao.com/mini_login.htm?appName=taobao',
+            text: '扫码登录更便捷\\n密码登录短信登录\\n登录',
+            hasPwdInput: true,
+          },
+          { throwError: 'Execution context was destroyed, most likely because of a navigation' },
+          {
+            url: 'https://myseller.taobao.com/home.htm/QnworkbenchHome/',
+            text: '天猫商家中心\\n示例品牌旗舰店',
+            hasPwdInput: false,
+          },
+        ]"""
+    )
+    res = _run_node_attempt(script)
+    assert res["status"] == "ok"
+    typed_chars = [e["ch"] for e in res["events"] if e["op"] == "char"]
+    assert typed_chars == list("seller:sub") + list("secret")
+    assert all(len(c) == 1 for c in typed_chars)
+    clicks = [e for e in res["events"] if e["op"] == "click"]
+    # Clicked account input, password input, and submit button in order
+    assert [(c["x"], c["y"]) for c in clicks] == [(100, 200), (100, 260), (100, 330)]
+
+
+def test_post_submit_halts_immediately_on_slider_captcha():
+    script = _mock_eval_script(
+        """[
+          {
+            url: 'https://havanalogin.taobao.com/mini_login.htm',
+            text: '请拖动滑块完成安全验证',
+            hasPwdInput: true,
+          }
+        ]"""
+    )
+    res = _run_node_attempt(script)
+    assert res["status"] == "needs_manual_verify"
+    assert res["postIdx"] == 1
+
+
+def test_post_submit_halts_on_qr_only_challenge():
+    script = _mock_eval_script(
+        """[
+          {
+            url: 'https://loginmyseller.taobao.com/verify',
+            text: '为了您的账号安全，请使用扫码登录',
+            hasPwdInput: false,
+          }
+        ]"""
+    )
+    res = _run_node_attempt(script)
+    assert res["status"] == "needs_manual_verify"
+
+
+def test_post_submit_halts_on_wrong_password():
+    script = _mock_eval_script(
+        """[
+          {
+            url: 'https://havanalogin.taobao.com/mini_login.htm',
+            text: '账号或密码错误，请重新输入',
+            hasPwdInput: true,
+          }
+        ]"""
+    )
+    res = _run_node_attempt(script)
+    assert res["status"] == "auth_failed"
+
+
+def test_cached_auth_hold_does_not_trip_sibling_shops(tmp_path):
+    cfg = CollectorConfig(
+        shops=[
+            ShopConfig(
+                shop_key="douyin:a",
+                platform="douyin",
+                name="抖店A",
+                bit_seq=9,
+                credential_ref="douyin_9",
+                enabled=True,
+            ),
+            ShopConfig(
+                shop_key="douyin:b",
+                platform="douyin",
+                name="抖店B",
+                bit_seq=10,
+                credential_ref="douyin_10",
+                enabled=True,
+            ),
+        ]
+    )
+    cfg.schedule.max_concurrency = 1
+    cfg.schedule.shop_stagger_seconds = 0
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps(cfg.to_dict(), ensure_ascii=False), encoding="utf-8")
+
+    called: list[str] = []
+
+    def fake_exec(shop_item, day, force=False):
+        called.append(shop_item.shop_key)
+        if shop_item.shop_key == "douyin:a":
+            return {
+                "shop_key": shop_item.shop_key,
+                "state": "待人工验证",
+                "uploaded": False,
+                "skipped": True,
+                "cached_hold": True,
+                "message": "登录态待人工处理，已跳过本轮",
+            }
+        return {"shop_key": shop_item.shop_key, "state": "完整", "uploaded": True, "message": "已上传"}
+
+    engine = CollectorEngine(
+        config_path=cfg_path,
+        secrets_path=tmp_path / "secrets.json",
+        runtime_dir=tmp_path / "runtime",
+        shop_executor=fake_exec,
+    )
+    res = engine.run_once(run_shops=True, run_industry=False, day="2026-12-26", manual=False)
+    assert res["ok"] is True
+    assert called == ["douyin:a", "douyin:b"]
+    by_key = {s["shop_key"]: s for s in res["shops"]}
+    assert by_key["douyin:b"]["state"] == "完整"

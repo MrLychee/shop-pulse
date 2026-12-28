@@ -6,10 +6,11 @@ from datetime import date
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .analysis import dashboard
@@ -30,10 +31,22 @@ from .industry_intel import router as intel_router
 from .intel import local_store
 from .library import router as library_router
 from .mcp_server import build_mcp_server
+from .shop_insights import (
+    InsightModule,
+    get_module_insights,
+    refresh_module_insights,
+)
 from .storage import Store, Transition
 
 ROOT = Path(__file__).resolve().parents[1]
 Mode = Literal["real", "demo"]
+
+
+class InsightRefreshRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    module: InsightModule
+    platform: str = Field(default="", max_length=40)
+    team: str = Field(default="", max_length=40)
 
 
 def create_app(
@@ -45,8 +58,9 @@ def create_app(
     mcp_api_token: str | None = None,
     collector_api_token: str | None = None,
 ):
+    cfg = auth_config or AuthConfig.from_env(auth_enabled=auth_enabled)
     db_path = database or Path(os.getenv("SHOP_DB", ROOT / "runtime" / "shop.sqlite3"))
-    store = Store(db_path, data_dir or ROOT / "data")
+    store = Store(db_path, data_dir or ROOT / "data", include_demo=cfg.demo_data_enabled)
     store.initialize()
 
     if database is not None:
@@ -56,7 +70,6 @@ def create_app(
     chat_store = ChatStore(chat_db_path)
     chat_store.initialize()
 
-    cfg = auth_config or AuthConfig.from_env(auth_enabled=auth_enabled)
     auth_store = AuthStore(db_path)
     auth_store.initialize()
 
@@ -114,7 +127,9 @@ def create_app(
         summary="获取行业五平台离线演示数据",
         dependencies=[Depends(require_industry_read)],
     )
-    def industry_demo(category: Literal["bath", "foot", "baby"] = "bath"):
+    def industry_demo(request: Request, category: Literal["bath", "foot", "baby"] = "bath"):
+        if not getattr(getattr(request.app.state, "auth_config", None), "demo_data_enabled", True):
+            raise HTTPException(404, "当前环境已关闭演示数据")
         return make_demo(category)
 
     @api.get(
@@ -153,6 +168,109 @@ def create_app(
         return dashboard(store, mode, day.isoformat(), platform, team)
 
     @api.get(
+        "/api/{mode}/{day}/insights",
+        tags=["店铺监控"],
+        summary="获取六大专题页深度经营分析与每日 AI 研判",
+        dependencies=[Depends(require_shop_read)],
+    )
+    def get_insights(
+        mode: Mode,
+        day: date,
+        request: Request,
+        module: InsightModule = Query(...),
+        platform: str = Query("", max_length=40),
+        team: str = Query("", max_length=40),
+    ):
+        llm_caller = getattr(request.app.state, "insight_llm_caller", None)
+        return get_module_insights(
+            store,
+            chat_store,
+            mode=mode,
+            day=day.isoformat(),
+            module=module,
+            platform=platform,
+            team=team,
+            allowed_shops=None,
+            trigger_ai=True,
+            llm_caller=llm_caller,
+        )
+
+    @api.post(
+        "/api/{mode}/{day}/insights/refresh",
+        tags=["店铺监控"],
+        summary="手动重新生成专题页 AI 深度经营研判并刷新缓存",
+        dependencies=[Depends(require_shop_write)],
+    )
+    def refresh_insights(
+        mode: Mode,
+        day: date,
+        body: InsightRefreshRequest,
+        request: Request,
+    ):
+        llm_caller = getattr(request.app.state, "insight_llm_caller", None)
+        return refresh_module_insights(
+            store,
+            chat_store,
+            mode=mode,
+            day=day.isoformat(),
+            module=body.module,
+            platform=body.platform,
+            team=body.team,
+            allowed_shops=None,
+            llm_caller=llm_caller,
+        )
+
+    @api.get(
+        "/api/funds/overview",
+        tags=["资金管理"],
+        summary="读取多店可提现余额、冻结资金与保证金汇总（仅管理员）",
+    )
+    def funds_overview(
+        request: Request,
+        response: Response,
+        day: str | None = Query(default=None, description="目标业务日 YYYY-MM-DD，留空取最新可用快照"),
+        platform: str | None = Query(default=None, description="按平台过滤（拼多多/天猫/抖音）"),
+        ctx=Depends(require_shop_read),
+    ):
+        auth_enabled = bool(
+            getattr(getattr(request.app.state, "auth_config", None), "auth_enabled", True)
+        )
+        if auth_enabled and (ctx is None or ctx.user["role"] != "admin"):
+            raise HTTPException(403, "店铺资金管理仅限管理员查看")
+        response.headers["Cache-Control"] = "private, no-store"
+        return store.get_funds_overview(day=day, platform=platform, allowed_shops=None)
+
+    @api.get(
+        "/api/funds/withdrawals",
+        tags=["资金管理"],
+        summary="读取多店去重提现记录流水（仅管理员）",
+    )
+    def funds_withdrawals(
+        request: Request,
+        response: Response,
+        shop_key: str | None = Query(default=None, description="按店铺 shop_key 筛选"),
+        platform: str | None = Query(default=None, description="按平台筛选"),
+        status: str | None = Query(default=None, description="按提现状态关键字筛选"),
+        days: int = Query(default=90, ge=1, le=365),
+        limit: int = Query(default=200, ge=1, le=500),
+        ctx=Depends(require_shop_read),
+    ):
+        auth_enabled = bool(
+            getattr(getattr(request.app.state, "auth_config", None), "auth_enabled", True)
+        )
+        if auth_enabled and (ctx is None or ctx.user["role"] != "admin"):
+            raise HTTPException(403, "店铺资金管理仅限管理员查看")
+        response.headers["Cache-Control"] = "private, no-store"
+        return store.get_funds_withdrawals(
+            shop_key=shop_key,
+            platform=platform,
+            status=status,
+            days=days,
+            limit=limit,
+            allowed_shops=None,
+        )
+
+    @api.get(
         "/api/{mode}/{day}/issues",
         tags=["店铺监控"],
         summary="获取异常待办事项列表",
@@ -188,6 +306,7 @@ def create_app(
             "ads",
             "refunds",
             "chats",
+            "funds",
             "tasks",
             "data",
         ):

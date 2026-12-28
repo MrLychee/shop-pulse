@@ -16,6 +16,7 @@ import Industry from './Industry'
 import Dashboard from './Dashboard'
 import Details, { captions, download } from './Details'
 import ChatQcPage from './ChatQcPage'
+import FundsPage from './FundsPage'
 import { AuthProvider, readCsrfToken, redirectToLogin, useAuth } from './auth'
 import { UserMenu } from './UserMenu'
 import './dashboard.css'
@@ -89,11 +90,13 @@ function Root() {
   const location = useLocation(),
     navigate = useNavigate()
   const { config: authConfig, user: authUser, loading: authLoading } = useAuth()
-  const { filters, section, view, params } = parseLocation(location.pathname, location.search)
+  const demoEnabled = authConfig?.demo_enabled ?? true
+  const { filters, section, view, params } = parseLocation(location.pathname, location.search, demoEnabled)
   const { mode, platform, team, day: requestedDay } = filters
   const cleanPath = location.pathname.replace(/\/$/, '')
   const industry = cleanPath === '/industry'
   const chatsPage = cleanPath === '/chats'
+  const fundsPage = cleanPath === '/funds'
   const apiDocs = cleanPath === '/api-docs'
   const loginPage = cleanPath === '/login'
   const authBlocked = authLoading || (!!authConfig?.auth_enabled && !authUser)
@@ -174,14 +177,18 @@ function Root() {
       document.title = 'API 接口文档 · ShopPulse'
       return
     }
+    if (fundsPage) {
+      document.title = '资金管理 · ShopPulse'
+      return
+    }
     const viewTitle = industryPage(new URLSearchParams(location.search).get('view')).title
     document.title = (industry ? viewTitle + ' · 行业监控' : section.heading) + ' · ShopPulse'
-  }, [location.key, location.search, section, industry, apiDocs, loginPage])
+  }, [location.key, location.search, section, industry, fundsPage, apiDocs, loginPage])
 
   const go: Go = (type, key, tab) => show({ type, key, tab })
 
   useEffect(() => {
-    if (industry || apiDocs || loginPage || authBlocked || data.length) return
+    if (fundsPage || industry || apiDocs || loginPage || authBlocked || data.length) return
     const c = new AbortController()
     api<Dataset[]>('datasets', { signal: c.signal })
       .then((rows) => {
@@ -194,10 +201,10 @@ function Root() {
         if (!c.signal.aborted) fail(e.message)
       })
     return () => c.abort()
-  }, [industry, apiDocs, loginPage, authBlocked, data.length])
+  }, [fundsPage, industry, apiDocs, loginPage, authBlocked, data.length])
 
   useEffect(() => {
-    if (industry || apiDocs || loginPage || authBlocked || !d) return
+    if (fundsPage || industry || apiDocs || loginPage || authBlocked || !d) return
     const controller = new AbortController()
     fail('')
     loading(true)
@@ -212,7 +219,7 @@ function Root() {
         if (!controller.signal.aborted) loading(false)
       })
     return () => controller.abort()
-  }, [path, refresh, d, industry, apiDocs, loginPage, authBlocked])
+  }, [path, refresh, d, fundsPage, industry, apiDocs, loginPage, authBlocked])
 
   async function update(t: Issue, c: Command) {
     const csrf = readCsrfToken('shop_monitor')
@@ -266,6 +273,14 @@ function Root() {
         toggle={() => setExpanded((x) => !x)}
       />
     )
+  if (fundsPage)
+    return (
+      <FundsPage
+        expanded={expanded}
+        toggle={() => setExpanded((x) => !x)}
+        filters={filters}
+      />
+    )
 
   if (!chatsPage && (error || (data.length && !d)))
     return (
@@ -309,20 +324,26 @@ function Root() {
         <i />
         店铺监控 <ChevronRight /> {home ? '多店经营' : section.heading} <div className="spacer" />
         <span className={demo ? 'sample' : 'ok'}>{demo ? '模拟数据' : '实采快照'}</span>
-        <Segmented
-          value={mode}
-          options={['real', 'demo'].map((value) => {
-            const latest = [...data].reverse().find((x) => x.mode === value)
-            const count = value === mode && d ? d.shops : latest?.shops
-            return {
-              value,
-              label: (count ?? '—') + (value === 'real' ? ' 店实采' : ' 店模拟'),
-            }
-          })}
-          onChange={(m) => {
-            navigate(toPage({ type: view.type }, { mode: m, team: '', platform: '' }))
-          }}
-        />
+        {demoEnabled ? (
+          <Segmented
+            value={mode}
+            options={['real', 'demo'].map((value) => {
+              const latest = [...data].reverse().find((x) => x.mode === value)
+              const count = value === mode && d ? d.shops : latest?.shops
+              return {
+                value,
+                label: (count ?? '—') + (value === 'real' ? ' 店实采' : ' 店模拟'),
+              }
+            })}
+            onChange={(m) => {
+              navigate(toPage({ type: view.type }, { mode: m, team: '', platform: '' }))
+            }}
+          />
+        ) : (
+          <span className="meta">
+            {(d?.shops ?? data.find((x) => x.mode === 'real')?.shops ?? '—') + ' 店实采'}
+          </span>
+        )}
         <i />
         <span className="daySwitcher" aria-label="切换业务日期">
           {modeDays.length > 1 && (

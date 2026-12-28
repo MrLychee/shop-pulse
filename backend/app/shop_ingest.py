@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import sqlite3
 from datetime import UTC, date, datetime, timedelta
@@ -12,8 +13,35 @@ from pydantic import BaseModel, ConfigDict, Field
 
 ShopState = Literal["完整", "部分", "待人工验证", "待登录", "采集失败"]
 
-# Optional static baseline key overrides (empty by default in open-source build).
+# Baseline shop keys mapped to existing real.json indices so idx stays stable across days.
 BASELINE_SHOP_KEYS: dict[tuple[str, str], str] = {}
+
+
+class ShopWithdrawalPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    requested_at: str = ""
+    completed_at: str = ""
+    amount: float
+    status: str = ""
+    account_type: str = ""
+    bank_account_masked: str = ""
+    reference_no: str = ""
+    note: str = ""
+
+
+class ShopFundsPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    status: str = "ok"
+    account_type: str = ""
+    withdrawable: float | None = None
+    account_balance: float | None = None
+    frozen: float | None = None
+    withdrawing: float | None = None
+    deposit: float | None = None
+    marketing_withdrawable: float | None = None
+    note: str = ""
+    captured_at: str = ""
+    withdrawals: list[ShopWithdrawalPayload] = Field(default_factory=list)
 
 
 class ShopMetricsPayload(BaseModel):
@@ -44,6 +72,7 @@ class ShopMetricsPayload(BaseModel):
     fees: float | None = None
     delivery: float | None = None
     cogs: float | None = None
+    funds: ShopFundsPayload | None = None
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -161,6 +190,61 @@ def ensure_shop_tables(db: sqlite3.Connection) -> None:
             PRIMARY KEY(platform, product_id)
         )"""
     )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS shop_anomalies(
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            anomaly_id TEXT UNIQUE NOT NULL,
+            shop_key TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            subject_key TEXT NOT NULL,
+            first_day TEXT NOT NULL,
+            last_day TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            action_seq INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL
+        )"""
+    )
+    db.execute(
+        """CREATE INDEX IF NOT EXISTS idx_shop_anomalies_lookup
+           ON shop_anomalies(shop_key, kind, subject_key, status)"""
+    )
+
+
+def resolve_shop_anomaly(
+    db: sqlite3.Connection,
+    *,
+    shop_key: str,
+    kind: str,
+    subject_key: str,
+    day: str,
+) -> tuple[str, int]:
+    """Return a persistent episode ID (E01/E02/...) and current action sequence."""
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    row = db.execute(
+        """SELECT anomaly_id, action_seq, last_day
+           FROM shop_anomalies
+           WHERE shop_key=? AND kind=? AND subject_key=? AND status='open'
+           ORDER BY seq DESC LIMIT 1""",
+        (shop_key, kind, subject_key),
+    ).fetchone()
+    if row:
+        if day > row["last_day"]:
+            db.execute(
+                "UPDATE shop_anomalies SET last_day=?, updated_at=? WHERE anomaly_id=?",
+                (day, now, row["anomaly_id"]),
+            )
+        return str(row["anomaly_id"]), int(row["action_seq"])
+    next_seq = int(
+        db.execute("SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM shop_anomalies").fetchone()["n"]
+    )
+    anomaly_id = f"E{next_seq:02d}"
+    db.execute(
+        """INSERT INTO shop_anomalies(
+               anomaly_id, shop_key, kind, subject_key, first_day, last_day, status, action_seq, updated_at
+           ) VALUES (?,?,?,?,?,?,'open',1,?)""",
+        (anomaly_id, shop_key, kind, subject_key, day, day, now),
+    )
+    return anomaly_id, 1
 
 
 def seed_registry_from_static(db: sqlite3.Connection, datasets: dict[tuple[str, str], dict]) -> None:
@@ -287,15 +371,21 @@ def _generate_shop_alerts(idx: int, shop_obj: dict[str, Any], reviews: list[dict
                 }
             )
 
+    threshold = 3 if os.getenv("SHOP_BAD_REVIEW_MAX_LEVEL") == "3" else 2
     for rev in reviews:
-        if rev.get("level") in (1, 2):
+        if rev.get("level") is not None and 1 <= rev["level"] <= threshold:
             digest = hashlib.sha1(
                 f"{rev.get('id','')}|{rev.get('at','')}|{rev.get('text') or ''}".encode("utf-8")
             ).hexdigest()[:10]
+            if rev.get("review_id"):
+                digest = hashlib.sha256(str(rev["review_id"]).encode()).hexdigest()[:20]
             alerts.append(
                 {
                     "type": "差评",
                     "label": f"{_short_title(rev.get('title') or shop_obj['name'])} · 低星评价",
+                    "review_text": (rev.get("text") or "")[:4000],
+                    "review_at": rev.get("at") or "",
+                    "review_product": rev.get("id") or "",
                     "why": (rev.get("text") or "收到低星评价，请及时核实处理。")[:120],
                     "id": f"r_{idx}_差评_{digest}",
                     "action": f"case:{rev['index']}",
@@ -307,7 +397,7 @@ def _generate_shop_alerts(idx: int, shop_obj: dict[str, Any], reviews: list[dict
                     "shop": idx,
                 }
             )
-    return alerts
+    return list({a["id"]: a for a in alerts}.values())
 
 
 def _summarize_shop_alert(shop_obj: dict[str, Any], shop_alerts: list[dict[str, Any]]) -> tuple[str, str]:
@@ -384,8 +474,14 @@ def assemble_day_dataset(db: sqlite3.Connection, day: str) -> dict[str, Any] | N
         shop_hist = history_by_shop.get(shop_key, {})
         platform_name = payload["platform"]
 
-        # Stitch consecutive window ending at `day`
+        # Build contiguous calendar span from earliest available day in the 7-day
+        # window through `day` so missing days insert None rather than bridging gaps.
         avail_days = [d for d in window_days if d in shop_hist]
+        if avail_days:
+            start_pos = window_days.index(avail_days[0])
+            calendar_span = window_days[start_pos:]
+        else:
+            calendar_span = [day]
         prev_payload = shop_hist.get(prev_day)
         prev_metrics = (prev_payload or {}).get("metrics") or {}
 
@@ -442,11 +538,15 @@ def assemble_day_dataset(db: sqlite3.Connection, day: str) -> dict[str, Any] | N
                     p_copy["beforeSpend"] = prev_p.get("spend")
                 if prior_val and cur_val is not None:
                     p_copy["change"] = round((cur_val - prior_val) / prior_val * 100, 2)
-            if pid and len(avail_days) >= 2:
+            if pid and len(calendar_span) >= 2:
                 p_hist = []
-                for d_str in avail_days:
+                for d_str in calendar_span:
+                    day_payload = shop_hist.get(d_str)
+                    if not day_payload:
+                        p_hist.append(None)
+                        continue
                     matched = next(
-                        (x.get("value") for x in shop_hist[d_str].get("products", []) if x.get("id") == pid),
+                        (x.get("value") for x in day_payload.get("products", []) if x.get("id") == pid),
                         None,
                     )
                     p_hist.append(matched)
@@ -531,11 +631,29 @@ def assemble_day_dataset(db: sqlite3.Connection, day: str) -> dict[str, Any] | N
             if prev_metrics.get("ad") and prev_metrics.get("adRevenue") is not None:
                 shop_obj["roiPrior"] = round(float(prev_metrics["adRevenue"]) / float(prev_metrics["ad"]), 2)
 
-        if len(avail_days) >= 2:
+        missing_days = [
+            d
+            for d in calendar_span
+            if d not in shop_hist or (shop_hist[d].get("metrics") or {}).get("sales") is None
+        ]
+        shop_obj["series_days"] = calendar_span
+        shop_obj["missing_days"] = missing_days
+        shop_obj["series_complete"] = len(missing_days) == 0
+
+        if len(calendar_span) >= 2:
             shop_obj["series"] = {
-                "成交": [shop_hist[d].get("metrics", {}).get("sales") for d in avail_days],
-                "推广": [shop_hist[d].get("metrics", {}).get("ad") for d in avail_days],
-                "退款": [shop_hist[d].get("metrics", {}).get("refund") for d in avail_days],
+                "成交": [
+                    (shop_hist[d].get("metrics") or {}).get("sales") if d in shop_hist else None
+                    for d in calendar_span
+                ],
+                "推广": [
+                    (shop_hist[d].get("metrics") or {}).get("ad") if d in shop_hist else None
+                    for d in calendar_span
+                ],
+                "退款": [
+                    (shop_hist[d].get("metrics") or {}).get("refund") if d in shop_hist else None
+                    for d in calendar_span
+                ],
             }
             # Multi-day score curve & delta (pad to 7 points so curve[5]->curve[6] matches UI)
             raw_scores = [
@@ -593,6 +711,25 @@ def assemble_day_dataset(db: sqlite3.Connection, day: str) -> dict[str, Any] | N
             shop_reviews.append(rev_entry)
 
         shop_alerts = _generate_shop_alerts(idx, shop_obj, shop_reviews)
+        before, current = _parse_score_number(prev_metrics), _parse_score_number(metrics)
+        previous_scale = str(prev_metrics.get("score") or "").partition("/")[2].strip()
+        current_scale = str(metrics.get("score") or "").partition("/")[2].strip()
+        try:
+            minimum = max(0.0, float(os.getenv("SHOP_RATING_DROP_MIN", "0")))
+        except ValueError:
+            minimum = 0.0
+        if (before is not None and current is not None and previous_scale == current_scale
+                and shop_obj["state"] in ("完整","部分") and before > current
+                and round(before-current,4) >= minimum):
+            shop_alerts.append({
+                "type": "评分", "label": f"{shop_obj['name']} · 评分下降",
+                "why": f"{prev_day} 评分 {before:g}，{day} 评分 {current:g}，下降 {before-current:g}。",
+                "id": f"r_{idx}_评分_{day}", "action": f"scDetail:{idx}",
+                "phase": 0, "owner": "", "note": "", "verify": "", "log": [], "shop": idx,
+            })
+        for alert in shop_alerts:
+            alert["shop_key"] = shop_key
+            alert["collected_at"] = payload.get("collected_at", "")
         alert_label, alert_why = _summarize_shop_alert(shop_obj, shop_alerts)
         shop_obj["alert"] = alert_label
         shop_obj["why"] = alert_why
@@ -630,23 +767,56 @@ def sync_workflow_alerts(
     ).fetchall()
     existing = {r["task"]: (int(r["version"]), json.loads(r["payload"])) for r in existing_rows}
 
-    # 1. Insert new alerts or refresh phase==0 unclaimed alerts
+    # 1. Insert new alerts or refresh phase==0 unclaimed alerts (with persistent E01 / T01 IDs)
     for alert_id, alert in incoming_by_id.items():
+        shop_key = str(alert.get("shop_key") or f"shop:{alert.get('shop')}")
+        previous = existing.get(alert_id)
+        if previous and previous[1].get("phase", 0) == 3:
+            # A fresh login failure after a successful collection is a new episode.
+            # Keep the earlier evidence and make any stale browser mutation conflict.
+            closed = previous[1]
+            if alert["type"] != "采集" or not closed.get("log") or closed["log"][-1].get("action") != "auto_resolve":
+                continue
+            archived = alert_id + "_closed_" + closed["anomaly_id"]
+            db.execute(
+                "UPDATE workflow SET task=?,payload=? WHERE mode=? AND day=? AND task=?",
+                (archived,json.dumps(dict(closed,id=archived),ensure_ascii=False),mode,day,alert_id),
+            )
+            del existing[alert_id]
+        anomaly_id, action_seq = resolve_shop_anomaly(
+            db,
+            shop_key=shop_key,
+            kind=str(alert.get("type") or "异常"),
+            subject_key=alert_id if alert["type"] in ("差评","评分") else str(alert.get("action") or alert_id),
+            day=day,
+        )
+        enriched = dict(alert)
+        enriched.setdefault("shop_key", shop_key)
+        enriched["anomaly_id"] = anomaly_id
+        enriched["action_seq"] = action_seq
+        enriched["action_ref"] = f"T{action_seq:02d}"
         if alert_id not in existing:
             db.execute(
-                "INSERT INTO workflow(mode, day, task, version, payload) VALUES (?,?,?,0,?)",
-                (mode, day, alert_id, json.dumps(alert, ensure_ascii=False)),
+                "INSERT INTO workflow(mode, day, task, version, payload) VALUES (?,?,?,?,?)",
+                (mode, day, alert_id, previous[0]+1 if previous else 0, json.dumps(enriched, ensure_ascii=False)),
             )
         else:
             ver, old_obj = existing[alert_id]
-            if old_obj.get("phase", 0) == 0:
+            if old_obj.get("phase", 0) == 0 or alert["type"] == "差评":
                 refreshed = dict(old_obj)
+                for field in ("review_text","review_at","review_product","collected_at"):
+                    if field in enriched:
+                        refreshed[field] = enriched[field]
                 refreshed.update(
-                    type=alert["type"],
-                    label=alert["label"],
-                    why=alert["why"],
-                    action=alert["action"],
-                    shop=alert["shop"],
+                    type=enriched["type"],
+                    label=enriched["label"],
+                    why=enriched["why"],
+                    action=enriched["action"],
+                    shop=enriched["shop"],
+                    shop_key=enriched["shop_key"],
+                    anomaly_id=enriched["anomaly_id"],
+                    action_seq=enriched["action_seq"],
+                    action_ref=enriched["action_ref"],
                 )
                 db.execute(
                     "UPDATE workflow SET payload=? WHERE mode=? AND day=? AND task=?",

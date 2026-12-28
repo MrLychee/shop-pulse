@@ -5,7 +5,7 @@ import SearchPositions from './SearchPositions'
 import IndustryLibrary from './IndustryLibrary'
 import { industryPage } from './routes'
 import { BoardSkeleton, LoadingStatus, Refresh } from './BoardLoading'
-import { redirectToLogin } from './auth'
+import { redirectToLogin, useAuth } from './auth'
 import { UserMenu } from './UserMenu'
 import { useState, useEffect, useMemo } from 'react'
 import { useSearchParams } from 'react-router-dom'
@@ -1043,11 +1043,16 @@ export function Market({
   )
 }
 
+const cachedIndustry = new Map<string, Snapshot | LiveData>()
+
 export default function Industry({ expanded, toggle }: { expanded: boolean; toggle: () => void }) {
+  const { config, user } = useAuth()
+  const activeUserRef = user?.local_user_ref ?? ''
+  const demoEnabled = config?.demo_enabled ?? true
   const [params, navigate] = useSearchParams()
   const { view, title } = industryPage(params.get('view'))
   const collectIntel = view === 'history' && params.get('source') === 'intel'
-  const demo = !view && params.get('mode') === 'demo'
+  const demo = demoEnabled && !view && params.get('mode') === 'demo'
   const category =
     categoryOptions.find((x) => x.value === params.get('category'))?.value || categoryOptions[0].value
   const live = !view && !demo && params.get('mode') !== 'sample'
@@ -1057,15 +1062,19 @@ export default function Industry({ expanded, toggle }: { expanded: boolean; togg
     : demo
       ? '/api/industry/demo?category=' + category
       : '/api/industry/overview'
-  const [result, set] = useState<{ url: string; data?: Snapshot | LiveData }>()
+  const cacheKey = activeUserRef + '|' + url
+  const [result, set] = useState<{ url: string; data?: Snapshot | LiveData } | undefined>(() => {
+    const hit = cachedIndustry.get(cacheKey)
+    return hit ? { url, data: hit } : undefined
+  })
   const [fallbackFrom, setFallbackFrom] = useState<string | null>(null)
   const [revision, retry] = useState(0)
   const refresh = () => {
     set(undefined)
     retry((v) => v + 1)
   }
-  const data = result?.url === url ? result.data : undefined
-  const error = result?.url === url && !data
+  const data = result?.url === url ? result.data : cachedIndustry.get(cacheKey)
+  const error = result?.url === url && !result.data && !data
   const choose = (category: string) => navigate({ mode: 'demo', category })
   useEffect(() => {
     if (view) return
@@ -1094,13 +1103,14 @@ export default function Industry({ expanded, toggle }: { expanded: boolean; togg
             return
           }
         }
+        cachedIndustry.set(cacheKey, payload)
         set({ url, data: payload })
       })
       .catch(() => {
-        if (!c.signal.aborted) set({ url })
+        if (!c.signal.aborted && !cachedIndustry.has(cacheKey)) set({ url })
       })
     return () => c.abort()
-  }, [url, revision, view, live, selectedDay, navigate])
+  }, [url, cacheKey, revision, view, live, selectedDay, navigate])
   return (
     <>
       <header>
@@ -1123,7 +1133,7 @@ export default function Industry({ expanded, toggle }: { expanded: boolean; togg
               options={[
                 { label: '每日实采', value: 'live' },
                 { label: '首轮快照', value: 'real' },
-                { label: '5 平台演示', value: 'demo' },
+                ...(demoEnabled ? [{ label: '5 平台演示', value: 'demo' }] : []),
               ]}
               onChange={(m) => {
                 setFallbackFrom(null)
@@ -1142,7 +1152,7 @@ export default function Industry({ expanded, toggle }: { expanded: boolean; togg
         type="industry"
         industryView={view}
         expanded={expanded}
-        filters={{ mode: 'demo', platform: '', team: '' }}
+        filters={{ mode: demoEnabled ? 'demo' : 'real', platform: '', team: '' }}
       />
       <main className="industryFrame" aria-busy={!view && !data && !error}>
         {view ? (

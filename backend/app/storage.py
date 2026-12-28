@@ -10,6 +10,12 @@ from typing import Any
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
+from .funds_store import (
+    ensure_funds_tables,
+    query_funds_overview,
+    query_funds_withdrawals,
+    upsert_shop_funds,
+)
 from .shop_ingest import (
     ShopDailyReportPayload,
     SkuCatalogItem,
@@ -19,6 +25,7 @@ from .shop_ingest import (
     seed_registry_from_static,
     sync_workflow_alerts,
 )
+from .shop_insights import ensure_insight_cache_table
 
 
 class Transition(BaseModel):
@@ -40,26 +47,33 @@ FLOW = {
 
 
 class Store:
-    def __init__(self, path: Path, data_dir: Path):
+    def __init__(self, path: Path, data_dir: Path, *, include_demo: bool = True):
         self.path, self.data_dir = path, data_dir
+        self.include_demo = include_demo
         self.datasets: dict[tuple[str, str], dict[str, Any]] = {}
         self._static_datasets: dict[tuple[str, str], dict[str, Any]] = {}
 
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=6)
+        db = sqlite3.connect(self.path, timeout=15)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout = 15000")
         return db
 
     def initialize(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db, db:
+            db.execute("PRAGMA journal_mode = WAL")
             db.execute("""CREATE TABLE IF NOT EXISTS workflow(
                 mode TEXT NOT NULL, day TEXT NOT NULL, task TEXT NOT NULL,
                 version INTEGER NOT NULL, payload TEXT NOT NULL,
                 PRIMARY KEY(mode,day,task))""")
             ensure_shop_tables(db)
+            ensure_funds_tables(db)
+            ensure_insight_cache_table(db)
             for file in sorted(self.data_dir.glob("*.json")):
                 data = json.loads(file.read_text(encoding="utf-8"))
+                if not self.include_demo and data.get("mode") == "demo":
+                    continue
                 key = (data["mode"], data["day"])
                 if key in self._static_datasets:
                     raise ValueError(f"Duplicate mode/date: {key}")
@@ -107,6 +121,21 @@ class Store:
         body = model.model_dump(mode="json")
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT version,payload FROM shop_daily_reports WHERE day=? AND shop_key=?",
+                (day_str, model.shop_key),
+            ).fetchone()
+            if existing and model.collected_at:
+                prior = json.loads(existing["payload"]).get("collected_at")
+                if prior:
+                    try:
+                        old_at = datetime.fromisoformat(prior)
+                        new_at = datetime.fromisoformat(model.collected_at)
+                        stale = new_at < old_at
+                    except (TypeError, ValueError):
+                        stale = False
+                    if stale:
+                        raise HTTPException(409, "采集结果早于当前版本，请核对采集时间")
             idx = get_or_register_shop(
                 db,
                 shop_key=model.shop_key,
@@ -116,10 +145,6 @@ class Store:
                 team=model.team,
                 day=day_str,
             )
-            existing = db.execute(
-                "SELECT version FROM shop_daily_reports WHERE day=? AND shop_key=?",
-                (day_str, model.shop_key),
-            ).fetchone()
             version = (int(existing["version"]) + 1) if existing else 1
             db.execute(
                 """INSERT INTO shop_daily_reports(day, shop_key, node_id, state, payload, version, received_at)
@@ -140,6 +165,15 @@ class Store:
                     now,
                 ),
             )
+            if model.metrics.funds is not None:
+                upsert_shop_funds(
+                    db,
+                    day=day_str,
+                    shop_key=model.shop_key,
+                    platform=model.platform,
+                    shop_name=model.name,
+                    funds=model.metrics.funds,
+                )
             # Re-assemble affected day and any subsequent days within the 7-day trend window
             affected_days = [
                 r["day"]
@@ -314,3 +348,36 @@ class Store:
                 (json.dumps(obj, ensure_ascii=False), *key),
             )
             return dict(obj, version=change.version + 1)
+
+    def get_funds_overview(
+        self,
+        *,
+        day: str | None = None,
+        platform: str | None = None,
+        allowed_shops: set[str] | None = None,
+    ) -> dict[str, Any]:
+        with closing(self.connect()) as db:
+            return query_funds_overview(
+                db, day=day, platform=platform, allowed_shops=allowed_shops
+            )
+
+    def get_funds_withdrawals(
+        self,
+        *,
+        shop_key: str | None = None,
+        platform: str | None = None,
+        status: str | None = None,
+        days: int = 90,
+        limit: int = 200,
+        allowed_shops: set[str] | None = None,
+    ) -> dict[str, Any]:
+        with closing(self.connect()) as db:
+            return query_funds_withdrawals(
+                db,
+                shop_key=shop_key,
+                platform=platform,
+                status=status,
+                days=days,
+                limit=limit,
+                allowed_shops=allowed_shops,
+            )

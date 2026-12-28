@@ -31,6 +31,14 @@
 #app .suite.hasShelf {
   grid-template-rows: clamp(160px, 23.5%, 251px) minmax(0, 1fr);
 }
+#app .suite.hasShelf:has(.insightPanel) {
+  grid-template-rows: auto clamp(150px, 21%, 190px) minmax(0, 1fr);
+  gap: 0.65em;
+}
+#app .suite.singleView:has(.insightPanel) {
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 0.65em;
+}
 #app .suite .detailPage {
   padding: 0;
   min-width: 0;
@@ -1043,4 +1051,450 @@
 }
 .diagBoards .goodInk {
   color: #09815e;
+}
+
+/* 顶部紧凑可折叠经营研判带 */
+.insightPanel {
+  border: 1px solid #d9e6e6;
+  border-radius: 9px;
+  background: linear-gradient(180deg, #f8fcfb 0%, #ffffff 68%);
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.insightPanel.isError {
+  background: #fafbfc;
+  border-color: var(--hairline);
+}
+.insightHead {
+  display: flex;
+  align-items: center;
+  gap: 0.68em;
+  min-height: 34px;
+  padding: 0.34em 0.85em;
+  min-width: 0;
+}
+.insightBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.36em;
+  padding: 0.18em 0.56em;
+  border-radius: 999px;
+  font-size: 0.8em;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+  line-height: 1.35;
+}
+.insightBadge.tone-ready {
+  background: #e3f4f3;
+  color: #006669;
+  border: 1px solid #bfe0de;
+}
+.insightBadge.tone-generating {
+  background: #fdf4e7;
+  color: #9f5a10;
+  border: 1px solid #f2d7b0;
+}
+.insightBadge.tone-neutral {
+  background: #f1f4f7;
+  color: #4b5d6e;
+  border: 1px solid #dfe5ec;
+}
+.insightPulse {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #d9822b;
+  animation: insightPulseAnim 1.3s ease-in-out infinite;
+}
+@keyframes insightPulseAnim {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+@keyframes insightSpinAnim {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.insightSpin {
+  animation: insightSpinAnim 0.85s linear infinite;
+}
+.insightHeadline {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 0.9em;
+  font-weight: 500;
+  color: #1e2d3b;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.insightHeadline.mutedText {
+  color: #6b7a89;
+  font-weight: 400;
+}
+.insightSkeleton {
+  flex: 1;
+  max-width: 420px;
+  height: 12px;
+  border-radius: 4px;
+  background: linear-gradient(90deg, #eef3f3 25%, #e2ecec 50%, #eef3f3 75%);
+}
+.insightTools {
+  display: flex;
+  align-items: center;
+  gap: 0.42em;
+  flex: none;
+}
+.insightSignals {
+  display: flex;
+  align-items: center;
+  gap: 0.34em;
+}
+#app .insightPanel button.insightPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28em;
+  padding: 0.14em 0.5em;
+  border-radius: 999px;
+  border: 1px solid #f0cfc2;
+  background: #fdf4f0;
+  color: #9e4322;
+  font-size: 0.78em;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+#app .insightPanel button.insightPill b {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+#app .insightPanel button.insightPill:hover {
+  background: #fae8e0;
+  border-color: #e4b29f;
+  color: #823215;
+}
+.insightRefreshHint {
+  font-size: 0.78em;
+  color: #b4432a;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#app .insightPanel button.insightToolBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.26em;
+  padding: 0.16em 0.5em;
+  border-radius: 6px;
+  border: 1px solid #d5e0e4;
+  background: #fff;
+  color: #415566;
+  font-size: 0.78em;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+#app .insightPanel button.insightToolBtn:hover:enabled {
+  border-color: #00777a;
+  color: #006669;
+  background: #f1f9f8;
+}
+#app .insightPanel button.insightToolBtn:disabled {
+  color: #9aa7b4;
+  cursor: default;
+}
+#app .insightPanel button.insightToggle {
+  border-color: transparent;
+  background: transparent;
+  color: #5b6d7e;
+}
+#app .insightPanel button.insightToggle:hover:enabled {
+  background: #eef4f5;
+  color: #006669;
+  border-color: transparent;
+}
+
+.insightBody {
+  display: grid;
+  grid-template-columns: minmax(0, 1.62fr) minmax(0, 1fr);
+  gap: 0.75em;
+  padding: 0.48em 0.85em 0.56em;
+  border-top: 1px solid #e7efef;
+  min-width: 0;
+}
+.insightFindings {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 0.52em;
+  min-width: 0;
+}
+#app .insightPanel .insightCard {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 0.24em;
+  padding: 0.42em 0.62em;
+  border: 1px solid #e4ecec;
+  border-radius: 7px;
+  background: #fff;
+  min-width: 0;
+  text-align: left;
+}
+#app .insightPanel button.insightCard.isClickable:hover {
+  border-color: #7eb8b7;
+  background: #f3faf9;
+}
+#app .insightPanel .insightCard.kind-negative {
+  border-left: 2.5px solid #cb4f35;
+}
+#app .insightPanel .insightCard.kind-warning {
+  border-left: 2.5px solid #d9822b;
+}
+#app .insightPanel .insightCard.kind-positive {
+  border-left: 2.5px solid #0d8a6b;
+}
+#app .insightPanel .insightCard.kind-neutral {
+  border-left: 2.5px solid #8ea0b0;
+}
+.insightCardTop {
+  display: flex;
+  align-items: center;
+  gap: 0.34em;
+  min-width: 0;
+}
+.insightDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: #8ea0b0;
+}
+.insightDot.tone-negative {
+  background: #cb4f35;
+}
+.insightDot.tone-warning {
+  background: #d9822b;
+}
+.insightDot.tone-positive {
+  background: #0d8a6b;
+}
+.insightDot.tone-neutral {
+  background: #8ea0b0;
+}
+.insightCardTitle {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.84em;
+  font-weight: 600;
+  color: #1f2e3d;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.insightMetric {
+  font-size: 0.8em;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.insightMetric.tone-negative {
+  color: #b83d25;
+}
+.insightMetric.tone-warning {
+  color: #a65c12;
+}
+.insightMetric.tone-positive {
+  color: #087257;
+}
+.insightMetric.tone-neutral {
+  color: #536577;
+}
+.insightCardArrow,
+.insightActionArrow {
+  flex: none;
+  color: #8c9daa;
+}
+.insightCardDetail {
+  margin: 0;
+  font-size: 0.78em;
+  line-height: 1.38;
+  color: #586979;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.insightSide {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 0.34em;
+  min-width: 0;
+  padding-left: 0.7em;
+  border-left: 1px solid #e7efef;
+}
+.insightActions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2em;
+  min-width: 0;
+}
+#app .insightPanel .insightActionRow {
+  display: flex;
+  align-items: center;
+  gap: 0.4em;
+  padding: 0.14em 0.3em;
+  border-radius: 5px;
+  min-width: 0;
+  text-align: left;
+  width: 100%;
+}
+#app .insightPanel button.insightActionRow.isClickable:hover {
+  background: #eff7f7;
+  color: #006669;
+}
+.insightPrio {
+  flex: none;
+  padding: 0.04em 0.36em;
+  border-radius: 4px;
+  font-size: 0.72em;
+  font-weight: 700;
+  line-height: 1.35;
+}
+.insightPrio.p0 {
+  background: #fcebe8;
+  color: #b43620;
+}
+.insightPrio.p1 {
+  background: #fdf3e4;
+  color: #9e560e;
+}
+.insightPrio.p2 {
+  background: #eef2f6;
+  color: #4f6274;
+}
+.insightActionText {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.8em;
+  line-height: 1.3;
+  color: #2c3c4c;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.insightBreakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22em;
+  min-width: 0;
+}
+.insightBarTrack {
+  display: flex;
+  height: 4px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: #eef2f5;
+  gap: 1px;
+}
+.insightBarTrack i {
+  display: block;
+  height: 100%;
+}
+.insightBarTrack .seg-positive {
+  background: #0d8a6b;
+}
+.insightBarTrack .seg-warning {
+  background: #d9822b;
+}
+.insightBarTrack .seg-negative {
+  background: #cb4f35;
+}
+.insightBarTrack .seg-neutral {
+  background: #9aa8b5;
+}
+.insightBarLegend {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 0.62em;
+  overflow: hidden;
+  font-size: 0.75em;
+  color: #5b6c7c;
+  min-width: 0;
+}
+.insightLegItem {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.24em;
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.insightLegItem b {
+  color: #233342;
+  font-weight: 600;
+}
+.insightSavingTag {
+  flex: none;
+  margin-left: auto;
+  color: #b43620;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+@media (max-width: 1280px) {
+  .insightSignals .insightPill:nth-child(n + 3) {
+    display: none;
+  }
+  .insightBody {
+    grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+    gap: 0.55em;
+    padding: 0.4em 0.7em 0.48em;
+  }
+  .insightSide {
+    padding-left: 0.55em;
+  }
+  .insightBarLegend {
+    gap: 0.45em;
+  }
+}
+@media (max-height: 760px) {
+  #app .suite.hasShelf:has(.insightPanel) {
+    grid-template-rows: auto clamp(134px, 20%, 152px) minmax(0, 1fr);
+    gap: 0.48em;
+  }
+  .insightHead {
+    min-height: 30px;
+    padding: 0.24em 0.75em;
+  }
+  .insightBody {
+    padding: 0.34em 0.75em 0.4em;
+  }
+  #app .insightPanel .insightCard {
+    padding: 0.3em 0.52em;
+    gap: 0.14em;
+  }
+  .insightCardDetail {
+    -webkit-line-clamp: 1;
+  }
+  .insightSide {
+    gap: 0.2em;
+  }
+  #app .insightPanel .insightActionRow {
+    padding: 0.08em 0.26em;
+  }
 }

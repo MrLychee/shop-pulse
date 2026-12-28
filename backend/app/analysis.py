@@ -2,6 +2,9 @@
 
 from decimal import ROUND_HALF_UP, Decimal
 
+from .auth_api import shop_in_scope
+from .shop_ingest import BASELINE_SHOP_KEYS
+
 
 def money(x):
     return float(Decimal(str(x)).quantize(Decimal(".01"), rounding=ROUND_HALF_UP))
@@ -20,21 +23,56 @@ def growth(a, b):
     return 100 * (a - b) / b if a is not None and b else None
 
 
+def _buyer_pair(shop):
+    if (shop.get("buyerBefore") or 0) > 0 and (shop.get("buyers") or 0) > 0:
+        return shop["buyerBefore"], shop["buyers"]
+    if (shop.get("orderBefore") or 0) > 0 and (shop.get("orders") or 0) > 0:
+        return shop["orderBefore"], shop["orders"]
+    return None
+
+
 def attribution(shops):
-    fields = ("visitBefore", "buyerBefore", "before", "visitors", "buyers", "sales")
-    pair = [s for s in shops if all((s.get(k) or 0) > 0 for k in fields)]
-    if not pair or len(pair) != len(shops):
+    base_fields = ("visitBefore", "before", "visitors", "sales")
+    comparable = []
+    for s in shops:
+        if not all((s.get(k) or 0) > 0 for k in base_fields):
+            continue
+        pair = _buyer_pair(s)
+        if pair is None:
+            continue
+        comparable.append((s, pair[0], pair[1]))
+    if not comparable:
         return []
-    v0, b0, a0, v, b, a = (total(pair, k) for k in fields)
-    traffic = money((v - v0) * a0 / v0)
-    conversion = money((b - v * b0 / v0) * a0 / b0)
-    basket = money(a - a0 - traffic - conversion)
+    comp_shops = [s for s, _, _ in comparable]
+    v0 = Decimal(str(total(comp_shops, "visitBefore")))
+    a0 = Decimal(str(total(comp_shops, "before")))
+    v = Decimal(str(total(comp_shops, "visitors")))
+    a = Decimal(str(total(comp_shops, "sales")))
+    b0 = Decimal(str(money(sum(Decimal(str(b0_val)) for _, b0_val, _ in comparable))))
+    b = Decimal(str(money(sum(Decimal(str(b_val)) for _, _, b_val in comparable))))
+    if not (v0 and b0 and a0 and v and b and a):
+        return []
+    traffic = Decimal(str(money((v - v0) * a0 / v0)))
+    conversion = Decimal(str(money((b - v * b0 / v0) * a0 / b0)))
+    basket = Decimal(str(money(a - a0 - traffic - conversion)))
+    v0_f, b0_f, a0_f, v_f, b_f, a_f = map(float, (v0, b0, a0, v, b, a))
+    if not (v0_f and b0_f and a0_f and v_f and b_f and a_f):
+        return []
+    covered, total_shops = len(comparable), len(shops)
     return [
-        {"key": k, "previous": p, "current": c, "change": growth(c, p), "impact": m}
+        {
+            "key": k,
+            "previous": p,
+            "current": c,
+            "change": growth(c, p),
+            "impact": m,
+            "covered": covered,
+            "total": total_shops,
+        }
         for k, p, c, m in [
-            ("访客数", v0, v, traffic),
-            ("转化率", b0 / v0, b / v, conversion),
-            ("客单价", a0 / b0, a / b, basket),
+            ("访客数", v0_f, v_f, float(traffic)),
+            ("转化率", b0_f / v0_f, b_f / v_f, float(conversion)),
+            ("客单价", a0_f / b0_f, a_f / b_f, float(basket)),
         ]
     ]
 
@@ -79,11 +117,11 @@ def rank(store, all_shops):
 def decline_rule(p):
     if p.get("change") is None or p.get("value") is None:
         return "缺可比数据"
-    if any(p.get(k) is None for k in ("prior", "buyerBefore", "age")):
+    if p.get("prior") is None:
         return "基数待核"
-    if p["age"] < 7:
+    if p.get("age") is not None and p["age"] < 7:
         return "上架不足 7 天"
-    if p["prior"] < 100 or p["buyerBefore"] < 3:
+    if p["prior"] < 100 or (p.get("buyerBefore") is not None and p["buyerBefore"] < 3):
         return "前日低基数"
     return "可比"
 
@@ -104,16 +142,28 @@ def product(p):
     )
 
 
-def dashboard(store, mode, day, platform="", team=""):
+def dashboard(store, mode, day, platform="", team="", *, allowed_shops=None):
     data = store.dataset(mode, day)
-    shops = []
+    scoped_all = []
     for s in data["shops"]:
+        s_key = s.get("shop_key") or BASELINE_SHOP_KEYS.get((s.get("p", ""), s.get("name", "")), "")
+        if not shop_in_scope(
+            shop_key=s_key,
+            shop_id=str(s.get("id") or ""),
+            shop_name=str(s.get("name") or ""),
+            allowed_shops=allowed_shops,
+        ):
+            continue
+        scoped_all.append(s)
+
+    shops = []
+    for s in scoped_all:
         if (platform and s["p"] != platform) or (team and s["team"] != team):
             continue
         shops.append(
             dict(
                 s,
-                rank=rank(s, data["shops"]),
+                rank=rank(s, scoped_all),
                 prod=[product(p) for p in s["prod"]],
                 streak=consecutive(s.get("series", {}).get("成交", [])),
             )
@@ -174,6 +224,6 @@ def dashboard(store, mode, day, platform="", team=""):
         "history": data.get("history")
         if any(s["p"] == "拼多多" for s in active)
         else None,
-        "platforms": sorted({s["p"] for s in data["shops"]}),
-        "teams": sorted({s["team"] for s in data["shops"] if s["team"]}),
+        "platforms": sorted({s["p"] for s in scoped_all}),
+        "teams": sorted({s["team"] for s in scoped_all if s["team"]}),
     }

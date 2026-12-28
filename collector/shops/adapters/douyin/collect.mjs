@@ -2,14 +2,15 @@ import fs from 'node:fs'
 import {setTimeout as wait} from 'node:timers/promises'
 import {fileURLToPath} from 'node:url'
 import {report} from './report.mjs'
-import {openBitProfile, closeBitProfileIfOwned, readStdinCredentials, attemptPasswordLogin, EXIT_MANUAL_VERIFY, EXIT_AUTH_FAILED, EXIT_MANUAL_LOGIN} from '../../bit_login.mjs'
+import {openBitProfile, closeBitProfileIfOwned, readStdinCredentials, attemptPasswordLogin, createCdpInputDriver, EXIT_MANUAL_VERIFY, EXIT_AUTH_FAILED, EXIT_MANUAL_LOGIN} from '../../bit_login.mjs'
 import {CdpNetworkTap, humanWait} from '../../cdp_network.mjs'
 process.chdir(fileURLToPath(new URL('.',import.meta.url)))
 process.umask(0o077)
 const _cfg = JSON.parse(process.env.SHOP_CONFIG_JSON || '{}')
 const _creds = readStdinCredentials()
 const now=(offset=0)=>new Date(Date.now()+28800000+offset*86400000).toISOString().slice(0,19).replace('T',' ')
-const day=process.env.BUSINESS_DAY||now(-1).slice(0,10),name=_cfg.name||'',shopId=_cfg.shop_id!==undefined?String(_cfg.shop_id):'',dir=process.env.OUTPUT_DIR||('日报/'+day)
+const runYesterday=now(-1).slice(0,10)
+const day=process.env.BUSINESS_DAY||runYesterday,isHistorical=day!==runYesterday,name=_cfg.name||'',shopId=_cfg.shop_id!==undefined?String(_cfg.shop_id):'',dir=process.env.OUTPUT_DIR||('日报/'+day)
 const bitSeq=Number(_cfg.bit_seq||5),bitName=_cfg.bit_name||'抖音',bitApiUrl=_cfg.bit_api_url||'http://127.0.0.1:54345',autoOpen=_cfg.auto_open_window!==false
 const envLabel='比特'+bitSeq+'号'
 const jobs={},assert=(v,msg)=>{if(!v)throw Error(msg)},stop=(msg,code=2)=>{throw Object.assign(Error(msg),{stop:true,code})}
@@ -46,7 +47,7 @@ async function guard(){
  if(risk)stop('风控急停：'+risk.reason, EXIT_MANUAL_VERIFY)
  const r=await state()
  if(!r||r.url!==route||!r.shop)stop('店铺或页面身份变化')
- if(now(-1).slice(0,10)!==day)stop('跨日停止')
+ if(now(-1).slice(0,10)!==runYesterday)stop('跨日停止')
 }
 async function read(fn,...args){await guard();return evaluate(fn,...args)}
 const fx='https://fxg.jinritemai.com/ffa/',home=fx+'mshop/homepage/index',compass='https://compass.jinritemai.com/shop'
@@ -76,20 +77,33 @@ async function start(){
  try{
    await go(fx+'grs-new/qualification/common-tools')
  }catch(e){
-   let cur = await evaluate(()=>({url:location.href,text:(document.body?.innerText||'').slice(0,500)}))
-   if(!/login\.|passport\.|\/login\b/i.test(cur?.url||'') && !/请选择店铺/.test(cur?.text||'')){
-     // Currently logged into another Douyin shop under the same multi-shop email; open login/common to switch shop
-     await call('Page.navigate',{url:'https://fxg.jinritemai.com/login/common'})
+   // First try a single reload in case overnight SPA token expired while browser cookies remain valid
+   let recovered = false
+   try{
+     await call('Page.reload',{ignoreCache:true})
      await humanWait(2200, 3200)
-     cur = await evaluate(()=>({url:location.href,text:(document.body?.innerText||'').slice(0,500)}))
+     await go(fx+'grs-new/qualification/common-tools')
+     recovered = true
+   }catch{}
+   if(!recovered){
+     let cur = await evaluate(()=>({url:location.href,text:(document.body?.innerText||'').slice(0,500)}))
+     if(!/login\.|passport\.|\/login\b/i.test(cur?.url||'') && !/请选择店铺/.test(cur?.text||'')){
+       // Currently logged into another Douyin shop under the same multi-shop email; open login/common to switch shop
+       await call('Page.navigate',{url:'https://fxg.jinritemai.com/login/common'})
+       await humanWait(2200, 3200)
+       cur = await evaluate(()=>({url:location.href,text:(document.body?.innerText||'').slice(0,500)}))
+     }
+     if(/login\.|passport\.|\/login\b/i.test(cur?.url||'') || /请选择店铺/.test(cur?.text||'')){
+       const lr = await attemptPasswordLogin(evaluate, 'douyin', _creds, {
+         targetShopName: name,
+         inputDriver: createCdpInputDriver(call),
+       })
+       if(lr.status==='ok'){ await go(fx+'grs-new/qualification/common-tools') }
+       else if(lr.status==='auth_failed') stop(lr.message, EXIT_AUTH_FAILED)
+       else if(lr.status==='needs_manual_login') stop(lr.message, EXIT_MANUAL_LOGIN)
+       else stop(lr.message, EXIT_MANUAL_VERIFY)
+     } else { throw e }
    }
-   if(/login\.|passport\.|\/login\b/i.test(cur?.url||'') || /请选择店铺/.test(cur?.text||'')){
-     const lr = await attemptPasswordLogin(evaluate, 'douyin', _creds, { targetShopName: name })
-     if(lr.status==='ok'){ await go(fx+'grs-new/qualification/common-tools') }
-     else if(lr.status==='auth_failed') stop(lr.message, EXIT_AUTH_FAILED)
-     else if(lr.status==='needs_manual_login') stop(lr.message, EXIT_MANUAL_LOGIN)
-     else stop(lr.message, EXIT_MANUAL_VERIFY)
-   } else { throw e }
  }
  if(!shopId){console.log('已核实'+envLabel+' 抖店',name);return}
  for(let i=0;i<16;i++){
@@ -100,14 +114,43 @@ async function start(){
 }
 const slash=day.replaceAll('-','/')
 async function ready(fn,msg){
- for(let i=0;i<20;i++){if(await read(fn))return;await wait(450)}
+ for(let i=0;i<28;i++){if(await read(fn))return;await wait(500)}
  throw Error(msg)
 }
-async function yesterday(){
- await ready(()=>[...document.querySelectorAll('*')].some(x=>!x.children.length&&x.innerText==='近1天'&&x.getBoundingClientRect().width),'未找到单日筛选')
+async function pickDay(mode='compass'){
+ if(!isHistorical){
+  await read(()=>{
+   const anchor=[...document.querySelectorAll('*')].find(x=>!x.children.length&&x.innerText?.trim()==='经营数据')
+   anchor?.scrollIntoView({block:'center'})
+  }).catch(()=>{})
+  await ready(()=>[...document.querySelectorAll('*')].some(x=>!x.children.length&&x.innerText?.trim()==='近1天'&&x.getBoundingClientRect().width),'未找到单日筛选')
+  netTap?.clear()
+  await read(()=>[...document.querySelectorAll('*')].find(x=>!x.children.length&&x.innerText?.trim()==='近1天'&&x.getBoundingClientRect().width).click())
+  await wait(2600)
+  return
+ }
+ await ready(()=>Boolean(document.querySelector('.aurora-dorami-date-picker-wrapper')),'未找到罗盘日期选择器')
  netTap?.clear()
- await read(()=>[...document.querySelectorAll('*')].find(x=>!x.children.length&&x.innerText==='近1天'&&x.getBoundingClientRect().width).click())
- await wait(2400)
+ // Trigger aurora-dorami-date-picker onChange for exact single historical day
+ const [yy,mm,dd]=day.split('-').map(Number)
+ const fired=await read((y,m,d,preferType)=>{
+  const w=document.querySelector('.aurora-dorami-date-picker-wrapper')
+  if(!w)return null
+  const fk=Object.keys(w).find(k=>k.startsWith('__reactFiber'))
+  let cur=fk?w[fk]:null
+  for(let i=0;i<10&&cur;i++){
+   const mp=cur.memoizedProps||{}
+   if(mp.onChange&&mp.value?.date?.[0]){
+    const dt=mp.value.date[0].year(y).month(m-1).date(d).startOf('day')
+    mp.onChange({type:preferType,date:[dt,dt]})
+    return dt.format('YYYY-MM-DD')
+   }
+   cur=cur.return
+  }
+  return null
+ },yy,mm,dd,mode==='product'?'day':'custom')
+ assert(fired===day,'未能切换罗盘日期至 '+day)
+ await wait(2800)
 }
 const fix=v=>/^-?$/.test(v??'')?null:v.replace(/[¥,\s]/g,'')
 jobs.抖店=[home,async()=>{
@@ -118,7 +161,7 @@ jobs.抖店=[home,async()=>{
   }
  }).catch(()=>{})
  await wait(600)
- await yesterday()
+ await pickDay('compass')
  const o=await read(d=>{
  if(!document.body.innerText.includes(d+'-'+d))return null
  return (()=>Object.fromEntries([...document.querySelectorAll('div[class*="compassCard-"]')].map(x=>[x.querySelector('[class*=compassTitle-]')?.innerText.replace(/\n…$/,'').replace(/\n/g,'·').replace('时…','时间'),x.querySelector('[class*=compassVal-]')?.innerText.replace(/[\n¥, ]/g,'')]).filter(r=>r[0])))()
@@ -127,7 +170,7 @@ jobs.抖店=[home,async()=>{
  return {经营:Object.fromEntries(Object.entries(o).map(([k,v])=>[k,fix(v.replace('构成',''))]))}
 }]
 jobs.罗盘=[compass,async()=>{
- await yesterday()
+ await pickDay('compass')
  const txtTop=await read(()=>document.body.innerText)
  const secTop=txtTop.split('查看更多数据')[1]?.split('数据趋势')[0]||''
  await read(()=>[...document.querySelectorAll('*')].find(x=>!x.children.length&&x.innerText==='收支概况')?.scrollIntoView({block:'center'}))
@@ -138,7 +181,18 @@ jobs.罗盘=[compass,async()=>{
   ...Object.fromEntries([...secTop.matchAll(/(?:^|\n)([^\n]+)\n(?:¥\n)?([\d,.]+万?%?)\n较上周期/g)].map(m=>[m[1],fix(m[2])])),
   ...Object.fromEntries([...sec.matchAll(/(?:^|\n)([^\n]+)\n(?:¥\n)?([\d,.]+万?%?)\n较上周期/g)].map(m=>[m[1],fix(m[2])])),
  }
- const netRow=netTap?.findLatest('summary_core_index_v3')?.json?.data?.module_data?.homepage_core_index?.compass_general_multi_index_card_value?.data?.[0]
+ // Strictly verify summary_core_index_v3 matches target business day (both T-1 and historical)
+ // Prevents 08:00 AM stale "近1天" responses from mislabeling day-before-yesterday as yesterday!
+ const netHit=netTap?.findLatest('summary_core_index_v3',(j,entry)=>{
+  const u=decodeURIComponent(entry?.url||'')
+  return u.includes('begin_date='+slash)&&u.includes('end_date='+slash)
+ })
+ const anySummaryHit=netTap?.findLatest('summary_core_index_v3')
+ if(!netHit&&anySummaryHit){
+  const seenDate=decodeURIComponent(anySummaryHit.url||'').match(/begin_date=(\d{4}\/\d\d\/\d\d)/)?.[1]||'未知日期'
+  assert(false,'抖音罗盘尚未更新至 '+day+'（当前近1天仍为 '+seenDate+'），待稍后补采')
+ }
+ const netRow=netHit?.json?.data?.module_data?.homepage_core_index?.compass_general_multi_index_card_value?.data?.[0]
  const fenToYuan=(obj)=>{const v=obj?.index_value?.value;return (v&&v.unit===3&&typeof v.value==='number')?(v.value/100).toFixed(2):null}
  const intVal=(obj)=>{const v=obj?.index_value?.value;return (v&&typeof v.value==='number')?String(Math.round(v.value)):null}
  const c=txt.split('载体分布')[1]?.split('收支概况')[0]||'',b=txt.split('收支概况')[1]?.split('商家体验分')[0]||''
@@ -171,8 +225,13 @@ jobs.罗盘=[compass,async()=>{
  const ref=fs.existsSync(file('抖店'))?load('抖店').数据.经营:null
  const numVal=(v)=>{if(v==null)return NaN;const s=String(v).replace(/[¥,\s]/g,'');return s.endsWith('万')?Number(s.slice(0,-1))*10000:Number(s)}
  const approxEq=(a,b,rawB)=>{if(!Number.isFinite(a)||!Number.isFinite(b))return false;if(String(rawB||'').includes('万'))return Math.abs(a-b)<=Math.max(100,Math.abs(b)*0.02);return Math.abs(a-b)<0.02}
- if(ref){
-  assert(txt.includes('较上周期')&&['成交订单数','成交金额','用户支付金额','结算金额'].every(k=>metrics[k]!=null&&(ref[k]==null||approxEq(numVal(metrics[k]),numVal(ref[k]),ref[k]))),'近1天数据与抖店昨日不符')
+ if(isHistorical){
+  assert(netVerified,'未捕获到目标日 '+day+' 的罗盘网络明细')
+ }else if(ref){
+  // Once netVerified confirmed exact begin_date/end_date URL match, compare immutable T-1 totals (成交金额/用户支付金额);
+  // 结算金额 can shift mid-morning as buyers refund yesterday's orders, and 成交订单数 may be unpinned on custom cards.
+  const checkKeys=netVerified?['成交金额','用户支付金额']:['成交订单数','成交金额','用户支付金额','结算金额']
+  assert((netVerified||txt.includes('较上周期'))&&checkKeys.every(k=>metrics[k]!=null&&(ref[k]==null||approxEq(numVal(metrics[k]),numVal(ref[k]),ref[k]))),'近1天数据与抖店昨日不符')
  }else{
   assert(netVerified||(txt.includes('较上周期')&&metrics.成交金额!=null),'罗盘近1天核心指标未显示')
  }
@@ -180,17 +239,19 @@ jobs.罗盘=[compass,async()=>{
  return {经营:metrics,成交载体:split,收支:fees,...(netVerified?{网络校验:'CDP网络JSON已复核'}:{})}
 }]
 jobs.商品=[compass+'/commodity/product-list',async()=>{
- await yesterday()
+ await pickDay('product')
  let list=[],seen=new Set(),total=-1
  for(let i=0;i<70;i++){
- const a=await read(d=>{
+ const a=await read((d,iso,hist)=>{
  const t=document.body.innerText
- if(!t.replace(/\s/g,'').includes(d+'-'+d))return null
+ const pickerText=document.querySelector('.aurora-dorami-date-picker-wrapper')?.innerText||''
+ const dateOk=t.replace(/\s/g,'').includes(d+'-'+d)||(hist&&(pickerText.includes(iso)||pickerText.includes(d)))
+ if(!dateOk)return null
  const table=[...document.querySelectorAll('table')].find(x=>x.querySelector('thead')?.innerText.includes('商品信息'))
  if(!table)return null
  const cols=[...table.querySelector('thead tr').cells].map(c=>c.innerText.trim())
  return {cols,rows:[...table.querySelectorAll('tbody tr')].filter(r=>/ID\s*\d{8,}/.test(r.cells[1]?.innerText)).map(r=>[...r.cells].map(c=>c.innerText.trim())),total:Number(t.match(/共\s*(\d+)\s*条/)?.[1])}
- },slash)
+ },slash,day,isHistorical)
  assert(a&&a.rows.length&&a.cols.includes('成交金额'),'商品日期、栏目或明细未核实')
  if(i===0)total=a.total
  for(const r of a.rows){
@@ -222,7 +283,15 @@ jobs.评价=[fx+'maftersale/comment/review-details',async()=>{
  await read(()=>(()=>{const x=[...document.querySelectorAll('input[placeholder=开始日期]')].find(x=>x.getBoundingClientRect().width);x.focus();for(const t of ['mousedown','mouseup','click'])x.dispatchEvent(new MouseEvent(t,{bubbles:true}))})())
  await wait(500)
  for(let j=0;j<2;j++){
- assert(await read(d=>{let e=[...document.querySelectorAll('td.aurora-picker-cell-in-view[title="'+d+'"] .aurora-picker-cell-inner')].find(x=>x.getBoundingClientRect().width);if(!e)return false;e.click();return true},day),'未找到昨日日期')
+ let ok=false
+ for(let tries=0;tries<4;tries++){
+  ok=await read(d=>{let e=[...document.querySelectorAll('td.aurora-picker-cell-in-view[title="'+d+'"] .aurora-picker-cell-inner')].find(x=>x.getBoundingClientRect().width);if(!e)return false;e.click();return true},day)
+  if(ok)break
+  const moved=await read(()=>{const b=[...document.querySelectorAll('.aurora-picker-header-prev-btn')].find(x=>x.getBoundingClientRect().width);if(!b)return false;b.click();return true})
+  if(!moved)break
+  await wait(350)
+ }
+ assert(ok,'未找到目标日期 '+day)
  await wait(500)
  }
  for(let i=0;i<2;i++){
@@ -257,10 +326,107 @@ jobs.评价=[fx+'maftersale/comment/review-details',async()=>{
  }
  throw Error('超出评价翻页上限')
 }]
+jobs.资金=[home,async()=>{
+ if(isHistorical)return {状态:'unavailable',说明:'历史补采跳过实时资金快照',提现记录:[]}
+ const info=await read(()=>{
+  const el=[...document.querySelectorAll('*')].find(x=>!x.children.length&&(x.innerText||'').trim()==='资金'&&x.getBoundingClientRect().width>0)
+  if(!el)return {disabled:true}
+  let cur=el
+  for(let i=0;i<5&&cur;i++){
+   if(/headerDisabled|disabled/i.test(String(cur.className||'')))return {disabled:true}
+   cur=cur.parentElement
+  }
+  return {disabled:false}
+ })
+ if(info?.disabled){
+  return {状态:'no_permission',账户类型:'抖店资金账户',说明:'抖店子账号未开通资金查看权限（需主账号开通只读权限）',采集时间:now(),提现记录:[]}
+ }
+ // Navigate to Douyin Account Center (non-fatal if restricted or unverified)
+ const accUrl='https://fxg.jinritemai.com/ffa/fund-control/account-center'
+ await call('Page.navigate',{url:accUrl})
+ await humanWait(3200,4500)
+ const snap=await evaluate((shopName)=>{
+  const full=document.body?.innerText||''
+  const txt=full.split('收起导航').pop()||full
+  if(/需要实名认证后访问|未进行实名认证/.test(txt)) return {status:'no_permission',note:'抖店子账号未实名认证，被限制访问账户中心'}
+  if(/无权限|没有权限|权限不足/.test(txt)) return {status:'no_permission',note:'抖店子账号无账户中心查看权限'}
+  if(shopName && !full.includes(shopName)) return {status:'unavailable',note:'账户中心店铺身份未确认'}
+  const pick=(re)=>{const m=txt.match(re);return m?Number(m[1].replaceAll(',','')):null}
+  const avail=pick(/可提现(?:金额|余额)[^\d\n]{0,12}\n?\s*¥?\s*([\d,.]+)/)
+  const total=pick(/(?:账户总余额|总金额|账户余额)[^\d\n]{0,12}\n?\s*¥?\s*([\d,.]+)/)
+  const reserve=pick(/售后预留(?:金额)?[^\d\n]{0,12}\n?\s*¥?\s*([\d,.]+)/)
+  const frozenRaw=pick(/(?:已冻结金额|冻结金额|冻结款|不可提现)[^\d\n]{0,12}\n?\s*¥?\s*([\d,.]+)/)
+  const frozen=(reserve!==null||frozenRaw!==null)?Math.round(((reserve||0)+(frozenRaw||0))*100)/100:null
+  const pendingSettle=pick(/待结算(?:金额)?[^\d\n]{0,12}\n?\s*¥?\s*([\d,.]+)/)
+  const baseDep=pick(/基础保证金[^\d\n]{0,12}\n?\s*¥?\s*([\d,.]+)/)
+  const expDep=pick(/体验保证金[^\d\n]{0,12}\n?\s*¥?\s*([\d,.]+)/)
+  const deposit=(baseDep!==null||expDep!==null)?Math.round(((baseDep||0)+(expDep||0))*100)/100:pick(/保证金[^\d\n]{0,12}\n?\s*¥?\s*([\d,.]+)/)
+  if(avail===null&&total===null) return {status:'unavailable',note:'抖店账户中心已打开，暂未匹配到余额字段'}
+  return {status:'ok',avail,total,frozen,reserve,frozenRaw,pendingSettle,deposit}
+ },name)
+ route=null
+ if(snap.status==='no_permission'){
+  return {状态:'no_permission',账户类型:'抖店资金账户',说明:snap.note,采集时间:now(),提现记录:[]}
+ }
+ if(snap.status!=='ok'){
+  return {状态:'unavailable',账户类型:'抖店资金账户',说明:snap.note||'抖店资金暂不可用',采集时间:now(),提现记录:[]}
+ }
+ // Also collect withdrawal history from /ffa/fund-control/withdraw-record (non-fatal if empty or inaccessible)
+ let withdrawals=[]
+ try{
+  await humanWait(1200,2000)
+  await call('Page.navigate',{url:'https://fxg.jinritemai.com/ffa/fund-control/withdraw-record'})
+  await humanWait(3200,4500)
+  withdrawals=await evaluate(()=>{
+   const rows=[]
+   const trs=[...document.querySelectorAll('table tbody tr')]
+   for(const tr of trs){
+    const cells=[...tr.querySelectorAll('td')].map(td=>(td.innerText||'').replace(/\s+/g,' ').trim())
+    if(cells.length<5)continue
+    const reqAt=cells[0]||''
+    const compAt=cells[1]||''
+    const refNo=cells[2]||''
+    const amt=(cells[3]||'').replace(/[^\d.,-]/g,'')
+    const status=cells[4]||''
+    const bank=cells[5]||''
+    const way=cells[6]||''
+    const outBank=cells[8]||''
+    if(!/^\d{4}-\d{2}-\d{2}/.test(reqAt)) continue
+    rows.push({
+     提现请求时间:reqAt,
+     提现成功时间:compAt,
+     提现请求单号:refNo,
+     提现金额:amt,
+     提现状态:status,
+     资金账户:'聚合支付账户',
+     收款账户:bank,
+     备注:[way,outBank].filter(Boolean).join(' · '),
+    })
+   }
+   return rows.slice(0,50)
+  })
+  if(!Array.isArray(withdrawals)) withdrawals=[]
+ }catch{withdrawals=[]}
+ const noteParts=['抖店账户中心快照']
+ if(snap.pendingSettle!=null) noteParts.push('待结算 ¥'+snap.pendingSettle.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}))
+ if(snap.reserve!=null&&snap.reserve>0) noteParts.push('售后预留 ¥'+snap.reserve.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}))
+ return {
+  状态:'ok',
+  账户类型:'抖店资金账户',
+  可提现余额:snap.avail,
+  账户余额:snap.total,
+  冻结金额:snap.frozen,
+  提现中金额:0,
+  保证金:snap.deposit,
+  说明:noteParts.join(' · '),
+  采集时间:now(),
+  提现记录:withdrawals,
+ }
+}]
 
 
 const args=process.argv.slice(2)
-const keys=args.length?args:Object.keys(jobs)
+const keys=args.length?args:(isHistorical?['罗盘','商品','评价']:Object.keys(jobs))
 assert(keys.every(k=>Object.hasOwn(jobs,k)),'未知模块')
 fs.mkdirSync(dir,{recursive:true})
 const file=k=>dir+'/'+k+'.json'
@@ -283,13 +449,13 @@ try{
  try{
  if(route!==url)await go(url)
  const data=await fn()
- await guard()
+ if(k!=='资金') await guard()
  if(k==="体验")t.说明.push('按更新日期记录的滚动考核快照，与单日经营分开')
  t.记录=Object.fromEntries(Object.entries(data).map(([k,v])=>[k,Array.isArray(v)?v.length:1]))
  t.状态=t.说明.length?'有待核项':'已读取'
  save(k,{店铺:name,浏览器环境:envLabel,官方店号:shopId,业务日:day,来源:url,采集时间:now(),数据:data})
  t.完成=true
- }catch(e){t.说明.push(e.message);t.状态='待补采';if(e.stop)throw e}
+ }catch(e){t.说明.push(e.message);t.状态='待补采';if(e.stop && k!=='资金')throw e}
  finally{t.结束=now();index.任务[k]=t;save('任务',index);console.log(k,t.状态,t.记录,t.说明.join(' '))}
  await wait(700)
  }

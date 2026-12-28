@@ -20,6 +20,12 @@ export const EXIT_MANUAL_LOGIN = 13
 const CAPTCHA_OR_2FA_RE =
   /滑块|拖动|安全验证|请完成验证|图形验证码|短信验证码|获取验证码|手机验证|扫码登录|扫码验证|二次验证|身份验证|风险检测|人机验证|captcha|verify/i
 
+// Post-submit verification check: excludes bare "扫码登录" which permanently appears
+// as a corner tooltip ("扫码登录更便捷") on Taobao/Tmall's normal password login form.
+// QR-only challenges after submit are still caught when no password input remains.
+const POST_CAPTCHA_OR_2FA_RE =
+  /滑块|拖动|安全验证|请完成验证|图形验证码|短信验证码|获取验证码|手机验证|扫码验证|请.*扫码|扫一扫验证|二次验证|身份验证|风险检测|人机验证|captcha|verify/i
+
 const AUTH_ERROR_RE =
   /账号或密码错误|用户名或密码错误|密码错误|密码不正确|账号不存在|账号已被锁定|账号异常|登录失败/i
 
@@ -278,12 +284,118 @@ export async function selectDouyinShop(evalFn, targetShopName) {
   return { status: 'ok', message: `已自动选择抖店店铺「${pick.matched}」` }
 }
 
+function randBetween(lo, hi) {
+  const min = Math.max(0, Number(lo) || 0)
+  const max = Math.max(min, Number(hi) || min)
+  return min + Math.floor(Math.random() * (max - min + 1))
+}
+
 /**
- * Execute standard username/password form fill on a CDP eval function or Playwright Page.
+ * Create a native CDP input driver (isTrusted: true mouse move/click & char-by-char keyboard typing)
+ * so account/password re-login behaves like a real human rather than instant value injection.
+ */
+export function createCdpInputDriver(cdpCall, { getFrameOffset = null } = {}) {
+  let curX = randBetween(180, 420)
+  let curY = randBetween(140, 320)
+
+  const moveSmooth = async (tx, ty) => {
+    const steps = randBetween(6, 11)
+    const sx = curX
+    const sy = curY
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps
+      const ease = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2
+      const jitterX = i < steps ? randBetween(-2, 2) : 0
+      const jitterY = i < steps ? randBetween(-2, 2) : 0
+      const x = Math.round(sx + (tx - sx) * ease + jitterX)
+      const y = Math.round(sy + (ty - sy) * ease + jitterY)
+      await cdpCall('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y })
+      await wait(randBetween(16, 42))
+    }
+    curX = tx
+    curY = ty
+  }
+
+  return {
+    async clickRect(rect) {
+      const off = getFrameOffset ? (await getFrameOffset().catch(() => null)) || { x: 0, y: 0 } : { x: 0, y: 0 }
+      const tx = Math.round(off.x + rect.x + rect.width * (0.28 + Math.random() * 0.44))
+      const ty = Math.round(off.y + rect.y + rect.height * (0.3 + Math.random() * 0.4))
+      await moveSmooth(tx, ty)
+      await wait(randBetween(60, 140))
+      await cdpCall('Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x: tx,
+        y: ty,
+        button: 'left',
+        clickCount: 1,
+      })
+      await wait(randBetween(45, 105))
+      await cdpCall('Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x: tx,
+        y: ty,
+        button: 'left',
+        clickCount: 1,
+      })
+    },
+    async pressBackspace() {
+      await cdpCall('Input.dispatchKeyEvent', {
+        type: 'rawKeyDown',
+        key: 'Backspace',
+        code: 'Backspace',
+        windowsVirtualKeyCode: 8,
+        nativeVirtualKeyCode: 8,
+      })
+      await wait(randBetween(25, 60))
+      await cdpCall('Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key: 'Backspace',
+        code: 'Backspace',
+        windowsVirtualKeyCode: 8,
+        nativeVirtualKeyCode: 8,
+      })
+    },
+    async typeChar(ch) {
+      const codePoint = ch.codePointAt(0) || 0
+      if (codePoint >= 0x20 && codePoint <= 0x7e) {
+        const vk = ch >= 'a' && ch <= 'z' ? ch.toUpperCase().charCodeAt(0) : codePoint
+        await cdpCall('Input.dispatchKeyEvent', {
+          type: 'rawKeyDown',
+          key: ch,
+          windowsVirtualKeyCode: vk,
+        })
+        await cdpCall('Input.dispatchKeyEvent', {
+          type: 'char',
+          text: ch,
+          unmodifiedText: ch,
+          key: ch,
+        })
+        await wait(randBetween(18, 52))
+        await cdpCall('Input.dispatchKeyEvent', {
+          type: 'keyUp',
+          key: ch,
+          windowsVirtualKeyCode: vk,
+        })
+      } else {
+        await cdpCall('Input.insertText', { text: ch })
+      }
+    },
+  }
+}
+
+/**
+ * Execute standard username/password form fill with human-paced typing & mouse interaction.
  * Returns { status: 'ok' | 'needs_manual_verify' | 'auth_failed' | 'needs_manual_login', message: string }.
  */
 export async function attemptPasswordLogin(evalFn, platform, credentials, options = {}) {
   const targetShopName = options?.targetShopName || ''
+  const inputDriver = options?.inputDriver || null
+  const humanTiming = options?.humanTiming !== false
+  const pause = async (lo, hi) => {
+    if (!humanTiming) return
+    await wait(randBetween(lo, hi))
+  }
 
   // 0. Douyin may already be on the post-login "请选择店铺" screen
   if (platform === 'douyin' && targetShopName) {
@@ -317,103 +429,370 @@ export async function attemptPasswordLogin(evalFn, platform, credentials, option
     return { status: 'needs_manual_verify', message: '登录页要求滑块/短信/扫码验证，请人工在 Bit 窗口完成' }
   }
 
-  // 2a. Switch to email/password tab first and wait briefly so React mounts inputs
-  const switched = await evalFn((tabTexts) => {
-    const visible = (el) => {
-      if (!el) return false
-      const r = el.getBoundingClientRect()
-      return r.width > 0 && r.height > 0
-    }
-    for (const tabText of tabTexts) {
-      const tab = [...document.querySelectorAll('.account-center-switch-button,a,button,span,div')].find(
-        (el) => el.children.length <= 2 && visible(el) && el.innerText.trim() === tabText,
-      )
-      if (tab) {
-        tab.click()
-        return true
-      }
-    }
-    return false
-  }, spec.tabTexts)
-  if (switched) await wait(600)
+  // Natural initial viewing pause before interacting with the login form
+  await pause(650, 1250)
 
-  // 2b. Fill account & password, tick agreement checkbox, click submit
-  const fillRes = await evalFn(
-    (s, acc, pwd) => {
+  // 2a. Switch to email/password tab ONLY if password input is not already visible
+  if (!pre?.hasPwdInput) {
+    const tabRect = await evalFn((tabTexts) => {
       const visible = (el) => {
         if (!el) return false
         const r = el.getBoundingClientRect()
         return r.width > 0 && r.height > 0
       }
-      const setVal = (el, val) => {
-        const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')
-        proto?.set?.call(el, val)
-        el.dispatchEvent(new Event('input', { bubbles: true }))
-        el.dispatchEvent(new Event('change', { bubbles: true }))
-      }
-      let userEl = null
-      for (const sel of s.userSelectors) {
-        const cand = [...document.querySelectorAll(sel)].find(visible)
-        if (cand) {
-          userEl = cand
-          break
+      for (const tabText of tabTexts) {
+        const tab = [...document.querySelectorAll('.account-center-switch-button,a,button,span,div')].find(
+          (el) => el.children.length <= 2 && visible(el) && el.innerText.trim() === tabText,
+        )
+        if (tab) {
+          tab.scrollIntoView({ block: 'center' })
+          const r = tab.getBoundingClientRect()
+          return { x: r.x, y: r.y, width: r.width, height: r.height }
         }
       }
-      let passEl = null
-      for (const sel of s.passSelectors) {
-        const cand = [...document.querySelectorAll(sel)].find(visible)
-        if (cand) {
-          passEl = cand
-          break
+      return null
+    }, spec.tabTexts)
+
+    if (tabRect) {
+      if (inputDriver?.clickRect) {
+        await inputDriver.clickRect(tabRect)
+      } else {
+        await evalFn((tabTexts) => {
+          const visible = (el) => {
+            if (!el) return false
+            const r = el.getBoundingClientRect()
+            return r.width > 0 && r.height > 0
+          }
+          for (const tabText of tabTexts) {
+            const tab = [...document.querySelectorAll('.account-center-switch-button,a,button,span,div')].find(
+              (el) => el.children.length <= 2 && visible(el) && el.innerText.trim() === tabText,
+            )
+            if (tab) {
+              tab.click()
+              return true
+            }
+          }
+          return false
+        }, spec.tabTexts)
+      }
+      await pause(600, 1050)
+    }
+  }
+
+  // 2b. Locate account & password inputs and submit button before typing
+  const formMeta = await evalFn((s) => {
+    const visible = (el) => {
+      if (!el) return false
+      const r = el.getBoundingClientRect()
+      return r.width > 0 && r.height > 0
+    }
+    const pickRect = (el) => {
+      if (!el) return null
+      el.scrollIntoView({ block: 'center' })
+      const r = el.getBoundingClientRect()
+      return { x: r.x, y: r.y, width: r.width, height: r.height, valLen: (el.value || '').length }
+    }
+    let userEl = null
+    for (const sel of s.userSelectors) {
+      const cand = [...document.querySelectorAll(sel)].find(visible)
+      if (cand) {
+        userEl = cand
+        break
+      }
+    }
+    let passEl = null
+    for (const sel of s.passSelectors) {
+      const cand = [...document.querySelectorAll(sel)].find(visible)
+      if (cand) {
+        passEl = cand
+        break
+      }
+    }
+    const btn = [...document.querySelectorAll('button,input[type="submit"],a')].find((el) => {
+      if (!visible(el)) return false
+      const t = (el.innerText || el.value || '').replace(/\s+/g, '')
+      return s.submitTexts.some((x) => t === x.replace(/\s+/g, ''))
+    })
+    if (!userEl || !passEl || !btn) return { found: false }
+    return {
+      found: true,
+      userRect: pickRect(userEl),
+      passRect: pickRect(passEl),
+    }
+  }, spec)
+
+  if (!formMeta?.found) {
+    return { status: 'needs_manual_verify', message: '未找到标准账密表单（可能需要扫码或短信登录），请人工处理' }
+  }
+
+  // Helper to human-type a field character-by-character (real trusted key events via inputDriver,
+  // or char-by-char DOM keydown/input/keyup fallback when no native inputDriver is passed)
+  const typeIntoField = async (fieldKind, selectors, rect, text, charDelayLo, charDelayHi) => {
+    const chars = Array.from(String(text))
+    if (inputDriver?.clickRect && inputDriver?.typeChar) {
+      await inputDriver.clickRect(rect)
+      await pause(180, 360)
+      if (rect.valLen > 0) {
+        await evalFn((sels) => {
+          const visible = (el) => {
+            if (!el) return false
+            const r = el.getBoundingClientRect()
+            return r.width > 0 && r.height > 0
+          }
+          for (const sel of sels) {
+            const el = [...document.querySelectorAll(sel)].find(visible)
+            if (el) {
+              el.focus()
+              el.select?.()
+              return true
+            }
+          }
+          return false
+        }, selectors)
+        await pause(100, 220)
+        if (inputDriver.pressBackspace) {
+          await inputDriver.pressBackspace()
+          await pause(180, 340)
         }
       }
-      if (!userEl || !passEl) return { filled: false }
-      setVal(userEl, acc)
-      setVal(passEl, pwd)
-      for (const sel of s.agreeSelectors) {
-        const box = [...document.querySelectorAll(sel)].find((el) => visible(el) && !el.checked)
-        if (box) box.click()
+      let burst = randBetween(4, 7)
+      for (let i = 0; i < chars.length; i++) {
+        await inputDriver.typeChar(chars[i])
+        if (i < chars.length - 1) {
+          burst -= 1
+          if (burst <= 0) {
+            await pause(Math.round(charDelayHi * 1.15), Math.round(charDelayHi * 1.85))
+            burst = randBetween(4, 7)
+          } else {
+            await pause(charDelayLo, charDelayHi)
+          }
+        }
+      }
+      return true
+    }
+
+    // Fallback: still character-by-character with realistic key events & per-char delays (never instant paste)
+    await evalFn((sels) => {
+      const visible = (el) => {
+        if (!el) return false
+        const r = el.getBoundingClientRect()
+        return r.width > 0 && r.height > 0
+      }
+      for (const sel of sels) {
+        const el = [...document.querySelectorAll(sel)].find(visible)
+        if (el) {
+          el.focus()
+          el.click()
+          const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')
+          proto?.set?.call(el, '')
+          el.dispatchEvent(new Event('input', { bubbles: true }))
+          return true
+        }
+      }
+      return false
+    }, selectors)
+    await pause(160, 320)
+
+    let accText = ''
+    let burst = randBetween(4, 7)
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i]
+      accText += ch
+      await evalFn(
+        (sels, nextVal, key) => {
+          const visible = (el) => {
+            if (!el) return false
+            const r = el.getBoundingClientRect()
+            return r.width > 0 && r.height > 0
+          }
+          for (const sel of sels) {
+            const el = [...document.querySelectorAll(sel)].find(visible)
+            if (el) {
+              el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }))
+              const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')
+              proto?.set?.call(el, nextVal)
+              el.dispatchEvent(new Event('input', { bubbles: true }))
+              el.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }))
+              return true
+            }
+          }
+          return false
+        },
+        selectors,
+        accText,
+        ch,
+      )
+      if (i < chars.length - 1) {
+        burst -= 1
+        if (burst <= 0) {
+          await pause(Math.round(charDelayHi * 1.15), Math.round(charDelayHi * 1.85))
+          burst = randBetween(4, 7)
+        } else {
+          await pause(charDelayLo, charDelayHi)
+        }
+      }
+    }
+    await evalFn((sels) => {
+      const visible = (el) => {
+        if (!el) return false
+        const r = el.getBoundingClientRect()
+        return r.width > 0 && r.height > 0
+      }
+      for (const sel of sels) {
+        const el = [...document.querySelectorAll(sel)].find(visible)
+        if (el) {
+          el.dispatchEvent(new Event('change', { bubbles: true }))
+          return true
+        }
+      }
+      return false
+    }, selectors)
+    return Boolean(fieldKind)
+  }
+
+  // Type account name like a human, pause naturally, then type password
+  await typeIntoField('account', spec.userSelectors, formMeta.userRect, credentials.account, 75, 185)
+  await pause(550, 1100)
+  await typeIntoField('password', spec.passSelectors, formMeta.passRect, credentials.password, 85, 205)
+  await pause(450, 850)
+
+  // Tick unchecked agreement checkbox(es) if present
+  const agreeRect = await evalFn((agreeSelectors) => {
+    const visible = (el) => {
+      if (!el) return false
+      const r = el.getBoundingClientRect()
+      return r.width > 0 && r.height > 0
+    }
+    for (const sel of agreeSelectors) {
+      const box = [...document.querySelectorAll(sel)].find((el) => visible(el) && !el.checked)
+      if (box) {
+        const r = box.getBoundingClientRect()
+        return { x: r.x, y: r.y, width: r.width, height: r.height }
+      }
+    }
+    return null
+  }, spec.agreeSelectors)
+
+  if (agreeRect) {
+    if (inputDriver?.clickRect) {
+      await inputDriver.clickRect(agreeRect)
+    } else {
+      await evalFn((agreeSelectors) => {
+        const visible = (el) => {
+          if (!el) return false
+          const r = el.getBoundingClientRect()
+          return r.width > 0 && r.height > 0
+        }
+        for (const sel of agreeSelectors) {
+          const box = [...document.querySelectorAll(sel)].find((el) => visible(el) && !el.checked)
+          if (box) {
+            box.click()
+            return true
+          }
+        }
+        return false
+      }, spec.agreeSelectors)
+    }
+    await pause(350, 680)
+  }
+
+  // Natural pause before clicking submit button
+  await pause(550, 1150)
+
+  const submitRect = await evalFn((submitTexts) => {
+    const visible = (el) => {
+      if (!el) return false
+      const r = el.getBoundingClientRect()
+      return r.width > 0 && r.height > 0
+    }
+    const btn = [...document.querySelectorAll('button,input[type="submit"],a')].find((el) => {
+      if (!visible(el)) return false
+      const t = (el.innerText || el.value || '').replace(/\s+/g, '')
+      return submitTexts.some((x) => t === x.replace(/\s+/g, ''))
+    })
+    if (!btn) return null
+    btn.scrollIntoView({ block: 'center' })
+    const r = btn.getBoundingClientRect()
+    return { x: r.x, y: r.y, width: r.width, height: r.height }
+  }, spec.submitTexts)
+
+  if (!submitRect) {
+    return { status: 'needs_manual_verify', message: '未找到登录提交按钮，请人工处理' }
+  }
+  if (inputDriver?.clickRect) {
+    await inputDriver.clickRect(submitRect)
+  } else {
+    await evalFn((submitTexts) => {
+      const visible = (el) => {
+        if (!el) return false
+        const r = el.getBoundingClientRect()
+        return r.width > 0 && r.height > 0
       }
       const btn = [...document.querySelectorAll('button,input[type="submit"],a')].find((el) => {
         if (!visible(el)) return false
         const t = (el.innerText || el.value || '').replace(/\s+/g, '')
-        return s.submitTexts.some((x) => t === x.replace(/\s+/g, ''))
+        return submitTexts.some((x) => t === x.replace(/\s+/g, ''))
       })
-      if (!btn) return { filled: false }
-      btn.click()
-      return { filled: true }
-    },
-    spec,
-    credentials.account,
-    credentials.password,
-  )
-
-  if (!fillRes?.filled) {
-    return { status: 'needs_manual_verify', message: '未找到标准账密表单（可能需要扫码或短信登录），请人工处理' }
+      btn?.click()
+      return Boolean(btn)
+    }, spec.submitTexts)
   }
 
-  // 3. Wait briefly for navigation or Douyin shop picker
-  await wait(4500)
-  if (platform === 'douyin' && targetShopName) {
-    const picked = await selectDouyinShop(evalFn, targetShopName)
-    if (picked.status !== 'not_picker') return picked
-  }
+  // 3. Poll briefly for post-submit navigation (Alibaba SSO redirects can take >4.5s),
+  //    immediately halting on auth error or any real CAPTCHA/slider/SMS/QR challenge.
+  const pollMs = Number(options?.postSubmitTimeoutMs) || 12000
+  const pollStepMs = Number(options?.postSubmitIntervalMs) || 1000
+  const initialWaitMs = Number(options?.initialWaitMs) || 2500
+  if (initialWaitMs > 0) await wait(initialWaitMs)
 
-  const post = await evalFn(() => ({
-    url: location.href,
-    text: (document.body?.innerText || '').slice(0, 1500),
-  }))
-  const postUrl = String(post?.url || '')
-  const postText = String(post?.text || '')
+  const deadline = Date.now() + Math.max(0, pollMs - initialWaitMs)
+  let post = null
+  while (true) {
+    if (platform === 'douyin' && targetShopName) {
+      try {
+        const picked = await selectDouyinShop(evalFn, targetShopName)
+        if (picked.status !== 'not_picker') return picked
+      } catch {}
+    }
 
-  if (AUTH_ERROR_RE.test(postText)) {
-    return { status: 'auth_failed', message: '账号或密码错误，已暂停自动重试，请在控制台核对密码' }
+    try {
+      post = await evalFn(() => ({
+        url: location.href,
+        text: (document.body?.innerText || '').slice(0, 1500),
+        hasPwdInput: [...document.querySelectorAll('input[type="password"]')].some((el) => {
+          const r = el.getBoundingClientRect()
+          return r.width > 0 && r.height > 0
+        }),
+      }))
+    } catch {
+      // Transient execution-context-destroyed while top frame is navigating off login
+      if (Date.now() < deadline) {
+        await wait(pollStepMs)
+        continue
+      }
+      return { status: 'needs_manual_verify', message: '提交登录后页面跳转异常，请人工在 Bit 窗口确认' }
+    }
+
+    const postUrl = String(post?.url || '')
+    const postText = String(post?.text || '')
+    const stillHasPwdInput = Boolean(post?.hasPwdInput)
+
+    if (AUTH_ERROR_RE.test(postText)) {
+      return { status: 'auth_failed', message: '账号或密码错误，已暂停自动重试，请在控制台核对密码' }
+    }
+    if (
+      POST_CAPTCHA_OR_2FA_RE.test(postText) ||
+      (/扫码登录/i.test(postText) && !stillHasPwdInput) ||
+      /captcha|verify|punish/i.test(postUrl)
+    ) {
+      return { status: 'needs_manual_verify', message: '提交登录后触发滑块/短信/扫码验证，请在 Bit 窗口人工完成' }
+    }
+    if (postUrl && !/login|passport|havanalogin/i.test(postUrl)) {
+      return { status: 'ok', message: '自动重登成功' }
+    }
+    if (Date.now() >= deadline) {
+      return { status: 'needs_manual_verify', message: '提交后仍停留在登录页，请人工在 Bit 窗口确认' }
+    }
+    await wait(pollStepMs)
   }
-  if (CAPTCHA_OR_2FA_RE.test(postText) || /captcha|verify|punish/i.test(postUrl)) {
-    return { status: 'needs_manual_verify', message: '提交登录后触发滑块/短信/扫码验证，请在 Bit 窗口人工完成' }
-  }
-  if (/login|passport/i.test(postUrl)) {
-    return { status: 'needs_manual_verify', message: '提交后仍停留在登录页，请人工在 Bit 窗口确认' }
-  }
-  return { status: 'ok', message: '自动重登成功' }
 }

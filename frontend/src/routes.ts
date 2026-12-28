@@ -101,10 +101,10 @@ export function toPage(v: View, f: Filters) {
   return section.path + '?' + p
 }
 
-export function parseLocation(path: string, search: string) {
+export function parseLocation(path: string, search: string, demoEnabled = true) {
   const p = new URLSearchParams(search)
   const section = sections.find((s) => s.path === (path.replace(/\/$/, '') || '/')) || sections[0]
-  const mode = p.get('mode') === 'real' ? 'real' : 'demo'
+  const mode = !demoEnabled ? 'real' : p.get('mode') === 'real' ? 'real' : 'demo'
   const rawDay = p.get('day') || ''
   const day = /^\d{4}-\d{2}-\d{2}$/.test(rawDay) ? rawDay : ''
   const filters = {
