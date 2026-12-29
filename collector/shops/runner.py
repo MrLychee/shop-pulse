@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..auth_flow import AuthGuard
+from ..bit_mcp import BitMcpClient
 from ..client import SyncClient
 from ..config import CollectorConfig, SecretsStore, ShopConfig
 from ..scheduler import BitLockManager
@@ -123,8 +124,10 @@ class ShopRunner:
         }
 
         self.log("info", f"开始采集店铺 {shop.name}（{shop.platform} · Bit {shop.bit_seq}）")
-        with self.bit_locks.acquire(shop.bit_seq):
-            proc = subprocess.run(
+        mcp = BitMcpClient.from_config(self.cfg, self.secrets)
+
+        def _exec_adapter() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
                 ["node", str(entry)],
                 input=stdin_payload,
                 env=env,
@@ -134,9 +137,41 @@ class ShopRunner:
                 check=False,
             )
 
+        with self.bit_locks.acquire(shop.bit_seq):
+            proc = _exec_adapter()
+            # Self-healing via BitBrowser MCP: reset stuck opening/closing window state once and retry
+            if proc.returncode == EXIT_BIT_UNAVAILABLE and mcp and shop.bit_seq > 0:
+                try:
+                    profile = mcp.find_browser_by_seq(shop.bit_seq)
+                    pid = str((profile or {}).get("id") or "")
+                    if pid:
+                        reset_res = mcp.reset_browser_state(pid)
+                        if reset_res.get("ok"):
+                            self.log("warn", f"Bit {shop.bit_seq} 窗口状态异常，已通过 MCP 自动重置并重试一次")
+                            proc = _exec_adapter()
+                except Exception:
+                    pass
+
         rc = proc.returncode
         err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()
         reason = err_tail[-1][:200] if err_tail else f"退出码 {rc}"
+
+        # Optional proxy diagnostics via BitBrowser MCP on non-zero network/window failures
+        if rc not in (0, EXIT_MANUAL_VERIFY, EXIT_AUTH_FAILED, EXIT_MANUAL_LOGIN) and mcp and shop.bit_seq > 0:
+            low = reason.lower()
+            if any(k in low for k in ("proxy", "timeout", "timed_out", "econn", "network", "err_")) or rc == EXIT_BIT_UNAVAILABLE:
+                try:
+                    profile = mcp.find_browser_by_seq(shop.bit_seq)
+                    pid = str((profile or {}).get("id") or "")
+                    if pid:
+                        pcheck = mcp.check_profile_proxy(pid)
+                        if not pcheck.get("direct"):
+                            diag = str(pcheck.get("message") or "")
+                            if diag:
+                                reason = f"{reason}｜{diag}"[:260]
+                                self.log("warn" if not pcheck.get("ok") else "info", f"Bit {shop.bit_seq} 代理诊断：{diag}")
+                except Exception:
+                    pass
 
         if rc == EXIT_MANUAL_VERIFY:
             self.auth_guard.record_outcome(day, shop.credential_ref, "needs_manual_verify", reason)

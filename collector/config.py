@@ -80,6 +80,8 @@ class MobileIndustryConfig:
     enabled: bool = False
     start_hour: int = 10
     serial: str = ""
+    cloud_phone_id: str = ""
+    cloud_phone_auto_shutdown: bool = True
     platforms: list[str] = field(default_factory=lambda: ["pdd", "douyin", "taobao", "jd"])
     keywords: list[str] = field(default_factory=list)
     keyword_limit: int = 7
@@ -174,6 +176,7 @@ class CollectorConfig:
     node_id: str = field(default_factory=lambda: f"node-{socket.gethostname().split('.')[0]}")
     server_url: str = "http://127.0.0.1:8005"
     bit_api_url: str = "http://127.0.0.1:54345"
+    bit_mcp_url: str = ""
     schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     industry: IndustryConfig = field(default_factory=IndustryConfig)
     mobile_industry: MobileIndustryConfig = field(default_factory=MobileIndustryConfig)
@@ -206,6 +209,7 @@ class CollectorConfig:
             "node_id": self.node_id,
             "server_url": self.server_url.rstrip("/"),
             "bit_api_url": self.bit_api_url.rstrip("/"),
+            "bit_mcp_url": self.bit_mcp_url.rstrip("/"),
             "schedule": asdict(self.schedule),
             "industry": {
                 "enabled": self.industry.enabled,
@@ -292,6 +296,8 @@ class CollectorConfig:
             enabled=bool(mob_raw.get("enabled", default_mob.enabled)),
             start_hour=max(0, min(23, int(mob_raw.get("start_hour", default_mob.start_hour)))),
             serial=str(mob_raw.get("serial", default_mob.serial)).strip(),
+            cloud_phone_id=str(mob_raw.get("cloud_phone_id", "")).strip(),
+            cloud_phone_auto_shutdown=bool(mob_raw.get("cloud_phone_auto_shutdown", True)),
             platforms=plats or list(default_mob.platforms),
             keywords=kws,
             keyword_limit=max(1, min(50, int(mob_raw.get("keyword_limit", default_mob.keyword_limit)))),
@@ -316,6 +322,7 @@ class CollectorConfig:
             node_id=str(raw.get("node_id") or default_cfg.node_id).strip(),
             server_url=str(raw.get("server_url") or default_cfg.server_url).strip().rstrip("/"),
             bit_api_url=str(raw.get("bit_api_url") or default_cfg.bit_api_url).strip().rstrip("/"),
+            bit_mcp_url=str(raw.get("bit_mcp_url") or "").strip().rstrip("/"),
             schedule=sched,
             industry=ind,
             mobile_industry=mob,
@@ -328,12 +335,14 @@ class CollectorConfig:
 @dataclass
 class SecretsStore:
     collector_api_token: str = ""
+    bit_mcp_api_key: str = ""
     credentials: dict[str, dict[str, str]] = field(default_factory=dict)
     api_keys: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "collector_api_token": self.collector_api_token,
+            "bit_mcp_api_key": self.bit_mcp_api_key,
             "credentials": self.credentials,
             "api_keys": self.api_keys,
         }
@@ -356,6 +365,7 @@ class SecretsStore:
                 }
         return cls(
             collector_api_token=str(raw.get("collector_api_token", "")).strip(),
+            bit_mcp_api_key=str(raw.get("bit_mcp_api_key", "")).strip(),
             credentials=creds,
             api_keys=api_keys,
         )
@@ -482,9 +492,16 @@ def mask_secrets_for_ui(secrets: SecretsStore) -> dict[str, Any]:
             "secret_masked": _mask_secret_key(sec),
             "source": source,
         }
+    bit_mcp_key = (secrets.bit_mcp_api_key or "").strip()
+    env_bit_mcp_key = os.getenv("BITBROWSER_MCP_API_KEY", "").strip()
+    eff_bit_mcp_key = bit_mcp_key or env_bit_mcp_key
+    bit_mcp_source = "local" if bit_mcp_key else ("env" if env_bit_mcp_key else "")
     return {
         "has_token": bool(token),
         "token_masked": masked_token,
+        "has_bit_mcp_key": bool(eff_bit_mcp_key),
+        "bit_mcp_key_masked": _mask_secret_key(eff_bit_mcp_key),
+        "bit_mcp_source": bit_mcp_source,
         "credentials": creds_out,
         "api_keys": api_keys_out,
     }

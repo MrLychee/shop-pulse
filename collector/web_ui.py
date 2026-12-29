@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from .bit_mcp import BitMcpClient, resolve_mcp_url
 from .config import (
     API_INTEL_CATALOG,
     ApiIntelProviderConfig,
@@ -104,7 +105,42 @@ def create_console_server(
             return True
 
         def _fetch_bit_profiles(self) -> dict[str, Any]:
-            cfg, _ = engine.current_config_and_secrets()
+            cfg, secrets = engine.current_config_and_secrets()
+            mcp = BitMcpClient.from_config(cfg, secrets)
+            if mcp:
+                try:
+                    raw_profiles = mcp.list_browsers()
+                    opened_ids = mcp.opened_browser_ids()
+                    items: list[dict[str, Any]] = []
+                    for p in raw_profiles:
+                        pid = str(p.get("id") or "")
+                        if p.get("seq") is None:
+                            continue
+                        items.append(
+                            {
+                                "seq": int(p["seq"]),
+                                "name": str(p.get("name") or ""),
+                                "id": pid,
+                                "running": bool(pid and pid in opened_ids),
+                                "proxy_type": str(p.get("proxyType") or "noproxy"),
+                                "proxy_host": str(p.get("host") or ""),
+                            }
+                        )
+                    items.sort(key=lambda x: x["seq"])
+                    running_count = sum(1 for x in items if x["running"])
+                    return {
+                        "ok": True,
+                        "via_mcp": True,
+                        "mcp_url": mcp.url,
+                        "profiles": items,
+                        "running_count": running_count,
+                    }
+                except Exception as exc:
+                    # Fall through to legacy local HTTP API if MCP endpoint is unreachable
+                    mcp_err = str(exc)
+            else:
+                mcp_err = ""
+
             base_url = cfg.bit_api_url.rstrip("/")
 
             def _post(route: str, payload: dict[str, Any], timeout: float = 2.5) -> dict[str, Any]:
@@ -120,7 +156,7 @@ def create_console_server(
             try:
                 health = _post("/health", {}, timeout=1.5)
                 if not health.get("success"):
-                    return {"ok": False, "error": "BitBrowser 本地服务未就绪", "profiles": []}
+                    return {"ok": False, "via_mcp": False, "error": mcp_err or "BitBrowser 本地服务未就绪", "profiles": []}
 
                 # Fetch all live PIDs so UI knows which windows are currently open
                 alive_pids: dict[str, Any] = {}
@@ -132,13 +168,13 @@ def create_console_server(
                     pass
 
                 # Paginate /browser/list (BitBrowser caps pageSize at 100)
-                items: list[dict[str, Any]] = []
+                items = []
                 seen_ids: set[str] = set()
                 for page in range(20):
                     body = _post("/browser/list", {"page": page, "pageSize": 100}, timeout=2.5)
                     if not body.get("success"):
                         if page == 0:
-                            return {"ok": False, "error": str(body.get("msg") or "BitBrowser 返回未就绪"), "profiles": []}
+                            return {"ok": False, "via_mcp": False, "error": str(body.get("msg") or "BitBrowser 返回未就绪"), "profiles": []}
                         break
                     batch = body.get("data", {}).get("list") or []
                     for p in batch:
@@ -159,9 +195,31 @@ def create_console_server(
                         break
                 items.sort(key=lambda x: x["seq"])
                 running_count = sum(1 for x in items if x["running"])
-                return {"ok": True, "profiles": items, "running_count": running_count}
+                return {
+                    "ok": True,
+                    "via_mcp": False,
+                    "mcp_error": mcp_err,
+                    "profiles": items,
+                    "running_count": running_count,
+                }
             except Exception:
-                return {"ok": False, "error": "请先启动比特浏览器客户端（本地接口未连接）", "profiles": []}
+                return {
+                    "ok": False,
+                    "via_mcp": False,
+                    "error": mcp_err or "请先启动比特浏览器客户端（本地接口未连接）",
+                    "profiles": [],
+                }
+
+        def _resolve_mcp_profile_id(self, mcp: BitMcpClient, body: dict[str, Any]) -> str:
+            pid = str(body.get("profile_id") or "").strip()
+            if pid:
+                return pid
+            seq = int(body.get("bit_seq") or 0)
+            if seq > 0:
+                found = mcp.find_browser_by_seq(seq)
+                if found and found.get("id"):
+                    return str(found["id"])
+            return ""
 
         def do_GET(self) -> None:
             if not self._check_local_guard(is_write=False):
@@ -187,10 +245,32 @@ def create_console_server(
                 self._send_json(404, {"error": "静态资源不存在"})
                 return
             if path == "/api/health":
-                self._send_json(200, {"status": "ok", "service": "shop-pulse-collector"})
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "service": "shop-pulse-collector",
+                        "collector_home": str(engine.config_path.parent.resolve()),
+                    },
+                )
                 return
             if path == "/api/bit/profiles":
                 self._send_json(200, self._fetch_bit_profiles())
+                return
+            if path == "/api/bit/mcp/phones":
+                cfg, secrets = engine.current_config_and_secrets()
+                mcp = BitMcpClient.from_config(cfg, secrets)
+                if not mcp:
+                    self._send_json(
+                        200,
+                        {"ok": False, "configured": False, "phones": [], "error": "尚未配置 BitBrowser MCP API Key"},
+                    )
+                    return
+                try:
+                    phones = mcp.list_phones()
+                    self._send_json(200, {"ok": True, "configured": True, "phones": phones})
+                except Exception as exc:
+                    self._send_json(200, {"ok": False, "configured": True, "phones": [], "error": str(exc)})
                 return
             if path == "/api/mobile/devices":
                 self._send_json(200, probe_mobile_devices())
@@ -231,10 +311,12 @@ def create_console_server(
                     cfg.server_url = str(body["server_url"]).strip().rstrip("/")
                 if "bit_api_url" in body and str(body["bit_api_url"]).strip():
                     cfg.bit_api_url = str(body["bit_api_url"]).strip().rstrip("/")
+                if "bit_mcp_url" in body:
+                    cfg.bit_mcp_url = str(body["bit_mcp_url"] or "").strip().rstrip("/")
                 if "industry_enabled" in body:
-                    cfg.industry.enabled = bool(body["industry_enabled"])
+                    cfg.industry_enabled = bool(body["industry_enabled"])
                 if "bit_keyword_schedule" in body:
-                    cfg.industry.bit_keyword_schedule = body["bit_keyword_schedule"] is True
+                    cfg.bit_keyword_schedule = body["bit_keyword_schedule"] is True
                 chat_body = body.get("chat") or {}
                 if "enabled" in chat_body:
                     cfg.chat.enabled = bool(chat_body["enabled"])
@@ -263,9 +345,20 @@ def create_console_server(
                     cfg.schedule.shop_stagger_seconds = max(0, min(300, int(sched["shop_stagger_seconds"])))
                 save_config(engine.config_path, cfg)
 
+                secrets_changed = False
                 tok = str(body.get("collector_api_token") or "").strip()
                 if tok:
                     secrets.collector_api_token = tok
+                    secrets_changed = True
+                if body.get("clear_bit_mcp_key") is True:
+                    secrets.bit_mcp_api_key = ""
+                    secrets_changed = True
+                else:
+                    mcp_key = str(body.get("bit_mcp_api_key") or "").strip()
+                    if mcp_key:
+                        secrets.bit_mcp_api_key = mcp_key
+                        secrets_changed = True
+                if secrets_changed:
                     save_secrets(engine.secrets_path, secrets)
                 engine.log("info", f"已更新服务器与调度配置（目标：{cfg.server_url}）")
                 self._send_json(200, {"ok": True})
@@ -291,6 +384,10 @@ def create_console_server(
                     enabled=bool(body.get("enabled", cur.enabled)),
                     start_hour=max(0, min(23, int(body.get("start_hour", cur.start_hour)))),
                     serial=str(body.get("serial", cur.serial) or "").strip(),
+                    cloud_phone_id=str(body.get("cloud_phone_id", cur.cloud_phone_id) or "").strip(),
+                    cloud_phone_auto_shutdown=bool(
+                        body.get("cloud_phone_auto_shutdown", cur.cloud_phone_auto_shutdown)
+                    ),
                     platforms=plats or list(valid_plats),
                     keywords=kws,
                     keyword_limit=max(1, min(50, int(body.get("keyword_limit", cur.keyword_limit)))),
@@ -578,6 +675,124 @@ def create_console_server(
 
                 threading.Thread(target=_bg_mobile, daemon=True, name="collector-manual-mobile").start()
                 self._send_json(200, {"ok": True, "started": True})
+                return
+
+            if path == "/api/bit/mcp/test":
+                cfg, secrets = engine.current_config_and_secrets()
+                key_override = str(body.get("bit_mcp_api_key") or "").strip()
+                url_override = str(body.get("bit_mcp_url") or "").strip()
+                if not url_override and str(body.get("bit_api_url") or "").strip():
+                    url_override = resolve_mcp_url(str(body["bit_api_url"]))
+                mcp = BitMcpClient.from_config(
+                    cfg, secrets, api_key_override=key_override, url_override=url_override
+                )
+                if not mcp:
+                    self._send_json(200, {"ok": False, "error": "请先填写 BitBrowser MCP API Key (x-api-key)"})
+                    return
+                res = mcp.ping()
+                if res.get("ok"):
+                    engine.log(
+                        "info",
+                        f"BitBrowser MCP 连接测试通过：{res.get('server_name')} v{res.get('version')}（{res.get('tool_count')} 个工具）",
+                    )
+                else:
+                    engine.log("warn", f"BitBrowser MCP 连接测试失败：{res.get('error')}")
+                self._send_json(200, res)
+                return
+
+            if path == "/api/bit/mcp/reset-state":
+                cfg, secrets = engine.current_config_and_secrets()
+                mcp = BitMcpClient.from_config(cfg, secrets)
+                if not mcp:
+                    self._send_json(400, {"error": "请先在「同步与定时」配置 BitBrowser MCP API Key"})
+                    return
+                pid = self._resolve_mcp_profile_id(mcp, body)
+                if not pid:
+                    self._send_json(404, {"error": "未找到对应的 BitBrowser 窗口"})
+                    return
+                res = mcp.reset_browser_state(pid)
+                engine.log("info" if res["ok"] else "warn", f"MCP 重置窗口状态 ({pid[:8]}…): {res['message']}")
+                self._send_json(200, res)
+                return
+
+            if path == "/api/bit/mcp/clear-cache":
+                cfg, secrets = engine.current_config_and_secrets()
+                mcp = BitMcpClient.from_config(cfg, secrets)
+                if not mcp:
+                    self._send_json(400, {"error": "请先在「同步与定时」配置 BitBrowser MCP API Key"})
+                    return
+                pid = self._resolve_mcp_profile_id(mcp, body)
+                if not pid:
+                    self._send_json(404, {"error": "未找到对应的 BitBrowser 窗口"})
+                    return
+                res = mcp.clear_browser_cache([pid])
+                engine.log("info" if res["ok"] else "warn", f"MCP 清理缓存（保扩展）({pid[:8]}…): {res['message']}")
+                self._send_json(200, res)
+                return
+
+            if path == "/api/bit/mcp/check-proxy":
+                cfg, secrets = engine.current_config_and_secrets()
+                mcp = BitMcpClient.from_config(cfg, secrets)
+                if not mcp:
+                    self._send_json(400, {"error": "请先在「同步与定时」配置 BitBrowser MCP API Key"})
+                    return
+                pid = self._resolve_mcp_profile_id(mcp, body)
+                if not pid:
+                    self._send_json(404, {"error": "未找到对应的 BitBrowser 窗口"})
+                    return
+                try:
+                    res = mcp.check_profile_proxy(pid)
+                    engine.log("info" if res["ok"] else "warn", f"MCP 代理检测 ({pid[:8]}…): {res['message']}")
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(200, {"ok": False, "message": str(exc)})
+                return
+
+            if path == "/api/bit/mcp/arrange-windows":
+                cfg, secrets = engine.current_config_and_secrets()
+                mcp = BitMcpClient.from_config(cfg, secrets)
+                if not mcp:
+                    self._send_json(400, {"error": "请先在「同步与定时」配置 BitBrowser MCP API Key"})
+                    return
+                raw_seqs = body.get("seqlist")
+                seq_list = (
+                    [int(s) for s in raw_seqs if str(s).isdigit() and int(s) > 0]
+                    if isinstance(raw_seqs, list)
+                    else None
+                )
+                res = mcp.arrange_windows(seq_list)
+                engine.log("info" if res["ok"] else "warn", f"MCP 窗口网格平铺: {res['message']}")
+                self._send_json(200, res)
+                return
+
+            if path == "/api/bit/mcp/phones/adb-connect":
+                cfg, secrets = engine.current_config_and_secrets()
+                mcp = BitMcpClient.from_config(cfg, secrets)
+                if not mcp:
+                    self._send_json(400, {"error": "请先在「同步与定时」配置 BitBrowser MCP API Key"})
+                    return
+                phone_id = str(body.get("phone_id") or cfg.mobile_industry.cloud_phone_id or "").strip()
+                if not phone_id:
+                    self._send_json(400, {"error": "请先选择一台云手机"})
+                    return
+                res = mcp.connect_cloud_phone_adb(phone_id)
+                engine.log("info" if res["ok"] else "warn", f"MCP 云手机 ADB 连接: {res['message']}")
+                self._send_json(200, res)
+                return
+
+            if path == "/api/bit/mcp/phones/shutdown":
+                cfg, secrets = engine.current_config_and_secrets()
+                mcp = BitMcpClient.from_config(cfg, secrets)
+                if not mcp:
+                    self._send_json(400, {"error": "请先在「同步与定时」配置 BitBrowser MCP API Key"})
+                    return
+                phone_id = str(body.get("phone_id") or cfg.mobile_industry.cloud_phone_id or "").strip()
+                if not phone_id:
+                    self._send_json(400, {"error": "请先选择一台云手机"})
+                    return
+                res = mcp.shutdown_phone(phone_id)
+                engine.log("info" if res["ok"] else "warn", f"MCP 关闭云手机: {res['message']}")
+                self._send_json(200, res)
                 return
 
             if path == "/api/actions/run-once":

@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+from ...bit_mcp import BitMcpClient
 from ...client import SyncClient
-from ...config import CollectorConfig
+from ...config import CollectorConfig, SecretsStore
 from .adb_device import AdbDevice, DeviceBlockedError, DeviceError, list_devices
 from .douyin import DouyinMallCollector
 from .jd import JdMobileCollector
@@ -100,12 +101,14 @@ class MobileIndustryRunner:
         self,
         *,
         cfg: CollectorConfig,
+        secrets: SecretsStore | None = None,
         client: SyncClient,
         runtime_dir: Path,
         logger: Callable[[str, str], None],
         on_progress: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.cfg = cfg
+        self.secrets = secrets
         self.client = client
         self.runtime_dir = runtime_dir
         self.log = logger
@@ -149,8 +152,50 @@ class MobileIndustryRunner:
             p for p in (platforms or mob.platforms) if p in PLATFORM_LABELS
         ] or ["pdd", "douyin", "taobao", "jd"]
 
+        # Optional BitBrowser Cloud Phone ADB lifecycle via MCP
+        active_serial = mob.serial or None
+        cloud_mcp: BitMcpClient | None = None
+        cloud_phone_started = False
+        if mob.cloud_phone_id:
+            cloud_mcp = BitMcpClient.from_config(self.cfg, self.secrets)
+            if not cloud_mcp:
+                msg = "已选择 BitBrowser 云手机，但未配置 BitBrowser MCP API Key"
+                self.log("warn", msg)
+                return {"ok": False, "state": "no_device", "error": msg, "platforms": {}}
+            self.log("info", f"正在通过 BitBrowser MCP 启动云手机 ({mob.cloud_phone_id[:8]}…) 并开启 ADB…")
+            conn = cloud_mcp.connect_cloud_phone_adb(mob.cloud_phone_id)
+            if not conn.get("ok") or not conn.get("serial"):
+                msg = str(conn.get("message") or "云手机 ADB 连接失败")
+                self.log("warn", msg)
+                return {"ok": False, "state": "no_device", "error": msg, "platforms": {}}
+            cloud_phone_started = True
+            active_serial = str(conn["serial"])
+            self.log("info", f"云手机 ADB 已就绪：{active_serial}")
+
         try:
-            dev = AdbDevice(serial=mob.serial or None)
+            return self._run_cycle_on_serial(
+                active_serial=active_serial,
+                target_platforms=target_platforms,
+                keywords=keywords,
+            )
+        finally:
+            if cloud_phone_started and cloud_mcp and mob.cloud_phone_auto_shutdown:
+                try:
+                    sd = cloud_mcp.shutdown_phone(mob.cloud_phone_id)
+                    self.log("info", f"云手机采完自动关机：{sd.get('message')}")
+                except Exception as exc:
+                    self.log("warn", f"云手机自动关机异常：{exc}")
+
+    def _run_cycle_on_serial(
+        self,
+        *,
+        active_serial: str | None,
+        target_platforms: list[str],
+        keywords: list[str] | None = None,
+    ) -> dict[str, Any]:
+        mob = self.cfg.mobile_industry
+        try:
+            dev = AdbDevice(serial=active_serial)
             dev.ensure_awake()
             dev_info = dev.info()
         except DeviceBlockedError as exc:

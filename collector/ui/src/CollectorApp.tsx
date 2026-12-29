@@ -9,6 +9,7 @@ import {
   Col,
   Divider,
   Drawer,
+  Dropdown,
   Empty,
   Form,
   Input,
@@ -35,12 +36,15 @@ import {
   Copy,
   ExternalLink,
   Globe,
+  LayoutGrid,
   Layers,
   Monitor,
+  MoreHorizontal,
   Pause,
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   Settings,
@@ -49,6 +53,7 @@ import {
   Store,
   Terminal,
   Trash2,
+  Wifi,
 } from 'lucide-react'
 
 const { Sider, Header, Content } = Layout
@@ -72,6 +77,8 @@ interface MobileIndustryConfig {
   enabled: boolean
   start_hour: number
   serial: string
+  cloud_phone_id?: string
+  cloud_phone_auto_shutdown?: boolean
   platforms: string[]
   keywords: string[]
   keyword_limit: number
@@ -79,6 +86,16 @@ interface MobileIndustryConfig {
   detail_limit: number
   max_reviews: number
   capture_thumbs: boolean
+}
+
+interface CloudPhoneInfo {
+  id: string
+  seq?: number
+  name: string
+  remark?: string
+  running?: boolean
+  adb_enabled?: boolean
+  region?: string
 }
 
 interface MobileDeviceInfo {
@@ -137,6 +154,7 @@ interface CollectorStateResponse {
     node_id: string
     server_url: string
     bit_api_url: string
+    bit_mcp_url?: string
     schedule: {
       timezone: string
       start_hour: number
@@ -167,6 +185,9 @@ interface CollectorStateResponse {
   secrets_masked: {
     has_token: boolean
     token_masked: string
+    has_bit_mcp_key?: boolean
+    bit_mcp_key_masked?: string
+    bit_mcp_source?: string
     credentials: Record<
       string,
       {
@@ -291,11 +312,28 @@ export function CollectorApp() {
   const [logLevel, setLogLevel] = useState<string>('all')
   const [loadingAction, setLoadingAction] = useState<string | null>(null)
 
-  // BitBrowser live profiles
-  const [bitInfo, setBitInfo] = useState<{ ok: boolean; profiles: { seq: number; name: string; id: string }[] }>({
+  // BitBrowser live profiles & MCP state
+  const [bitInfo, setBitInfo] = useState<{
+    ok: boolean
+    via_mcp?: boolean
+    mcp_url?: string
+    profiles: { seq: number; name: string; id: string; running?: boolean; proxy_type?: string }[]
+  }>({
     ok: false,
     profiles: [],
   })
+  const [mcpTestResult, setMcpTestResult] = useState<{
+    ok: boolean
+    tool_count?: number
+    version?: string
+    error?: string
+  } | null>(null)
+  const [cloudPhones, setCloudPhones] = useState<{
+    ok: boolean
+    configured?: boolean
+    phones: CloudPhoneInfo[]
+    error?: string
+  }>({ ok: false, phones: [] })
 
   // Mobile ADB devices & config draft
   const [mobileDevices, setMobileDevices] = useState<{
@@ -308,6 +346,8 @@ export function CollectorApp() {
   const [mobileDraft, setMobileDraft] = useState<{
     enabled: boolean
     start_hour: number
+    cloud_phone_id: string
+    cloud_phone_auto_shutdown: boolean
     platforms: string[]
     keywords_text: string
     keyword_limit: number
@@ -318,6 +358,8 @@ export function CollectorApp() {
   }>({
     enabled: true,
     start_hour: 10,
+    cloud_phone_id: '',
+    cloud_phone_auto_shutdown: true,
     platforms: ['pdd', 'douyin', 'taobao', 'jd'],
     keywords_text: '',
     keyword_limit: 7,
@@ -349,6 +391,8 @@ export function CollectorApp() {
             server_url: data.config.server_url,
             node_id: data.config.node_id,
             bit_api_url: data.config.bit_api_url,
+            bit_mcp_url: data.config.bit_mcp_url || '',
+            bit_mcp_api_key: '',
             collector_api_token: '',
             start_hour: data.config.schedule.start_hour,
             poll_interval_seconds: data.config.schedule.poll_interval_seconds,
@@ -388,6 +432,8 @@ export function CollectorApp() {
             setMobileDraft({
               enabled: Boolean(mob.enabled),
               start_hour: Number(mob.start_hour ?? 10),
+              cloud_phone_id: String(mob.cloud_phone_id || ''),
+              cloud_phone_auto_shutdown: mob.cloud_phone_auto_shutdown !== false,
               platforms: Array.isArray(mob.platforms) && mob.platforms.length ? mob.platforms : ['pdd', 'douyin', 'taobao', 'jd'],
               keywords_text: (mob.keywords || []).join(', '),
               keyword_limit: Number(mob.keyword_limit ?? 7),
@@ -407,13 +453,29 @@ export function CollectorApp() {
 
   const loadBitProfiles = useCallback(async () => {
     try {
-      const res = await apiRequest<{ ok: boolean; profiles: { seq: number; name: string; id: string }[] }>(
-        'GET',
-        '/api/bit/profiles',
-      )
+      const res = await apiRequest<{
+        ok: boolean
+        via_mcp?: boolean
+        mcp_url?: string
+        profiles: { seq: number; name: string; id: string; running?: boolean; proxy_type?: string }[]
+      }>('GET', '/api/bit/profiles')
       setBitInfo(res)
     } catch {
       setBitInfo({ ok: false, profiles: [] })
+    }
+  }, [])
+
+  const loadCloudPhones = useCallback(async () => {
+    try {
+      const res = await apiRequest<{
+        ok: boolean
+        configured?: boolean
+        phones: CloudPhoneInfo[]
+        error?: string
+      }>('GET', '/api/bit/mcp/phones')
+      setCloudPhones(res)
+    } catch {
+      setCloudPhones({ ok: false, phones: [] })
     }
   }, [])
 
@@ -436,9 +498,10 @@ export function CollectorApp() {
     loadState(true)
     loadBitProfiles()
     loadMobileDevices()
+    loadCloudPhones()
     const timer = window.setInterval(() => loadState(false), 5000)
     return () => window.clearInterval(timer)
-  }, [loadState, loadBitProfiles, loadMobileDevices])
+  }, [loadState, loadBitProfiles, loadMobileDevices, loadCloudPhones])
 
   const handleSaveMobileConfig = async () => {
     setLoadingAction('save-mobile')
@@ -446,6 +509,8 @@ export function CollectorApp() {
       await apiRequest('PUT', '/api/mobile/config', {
         enabled: mobileDraft.enabled,
         start_hour: mobileDraft.start_hour,
+        cloud_phone_id: mobileDraft.cloud_phone_id,
+        cloud_phone_auto_shutdown: mobileDraft.cloud_phone_auto_shutdown,
         platforms: mobileDraft.platforms,
         keywords: mobileDraft.keywords_text,
         keyword_limit: mobileDraft.keyword_limit,
@@ -653,6 +718,8 @@ export function CollectorApp() {
         server_url: vals.server_url,
         node_id: vals.node_id,
         bit_api_url: vals.bit_api_url,
+        bit_mcp_url: vals.bit_mcp_url?.trim() || '',
+        bit_mcp_api_key: vals.bit_mcp_api_key?.trim() || '',
         collector_api_token: vals.collector_api_token?.trim() || '',
         schedule: {
           start_hour: vals.start_hour,
@@ -664,9 +731,101 @@ export function CollectorApp() {
       })
       message.success('服务器与定时设置已保存')
       await loadState(true)
+      await loadBitProfiles()
+      await loadCloudPhones()
     } catch (err: any) {
       if (err?.errorFields) return
       message.error(`保存失败：${err.message}`)
+    } finally {
+      setLoadingAction(null)
+    }
+  }
+
+  const handleTestBitMcp = async () => {
+    try {
+      setLoadingAction('test-bit-mcp')
+      const vals = settingsForm.getFieldsValue(['bit_api_url', 'bit_mcp_url', 'bit_mcp_api_key'])
+      const res = await apiRequest<{
+        ok: boolean
+        server_name?: string
+        version?: string
+        tool_count?: number
+        error?: string
+      }>('POST', '/api/bit/mcp/test', {
+        bit_api_url: vals.bit_api_url || state?.config.bit_api_url || '',
+        bit_mcp_url: vals.bit_mcp_url?.trim() || '',
+        bit_mcp_api_key: vals.bit_mcp_api_key?.trim() || '',
+      })
+      setMcpTestResult(res)
+      if (res.ok) {
+        message.success(`BitBrowser MCP 连接成功（${res.tool_count || 0} 个工具就绪）`)
+        await loadBitProfiles()
+        await loadCloudPhones()
+      } else {
+        message.warning(`BitBrowser MCP 连接失败：${res.error || '请检查 x-api-key'}`)
+      }
+    } catch (err: any) {
+      message.error(`MCP 测试异常：${err.message}`)
+    } finally {
+      setLoadingAction(null)
+    }
+  }
+
+  const handleBitMcpAction = async (
+    action: 'check-proxy' | 'reset-state' | 'clear-cache',
+    record: ShopConfig,
+  ) => {
+    const key = `mcp-${action}-${record.shop_key}`
+    setLoadingAction(key)
+    try {
+      const res = await apiRequest<{ ok: boolean; message?: string }>('POST', `/api/bit/mcp/${action}`, {
+        bit_seq: record.bit_seq,
+      })
+      if (res.ok) message.success(`${record.name}：${res.message || '操作完成'}`)
+      else message.warning(`${record.name}：${res.message || '操作失败'}`)
+      await loadBitProfiles()
+    } catch (err: any) {
+      message.error(err.message)
+    } finally {
+      setLoadingAction(null)
+    }
+  }
+
+  const handleArrangeWindows = async () => {
+    setLoadingAction('arrange-win')
+    try {
+      const res = await apiRequest<{ ok: boolean; message?: string }>('POST', '/api/bit/mcp/arrange-windows', {})
+      if (res.ok) message.success(res.message || '已将当前打开的 BitBrowser 窗口一键网格平铺')
+      else message.warning(res.message || '窗口排布失败')
+    } catch (err: any) {
+      message.error(err.message)
+    } finally {
+      setLoadingAction(null)
+    }
+  }
+
+  const handleCloudPhoneAction = async (action: 'adb-connect' | 'shutdown') => {
+    const phoneId = mobileDraft.cloud_phone_id
+    if (!phoneId) {
+      message.warning('请先选择一台 BitBrowser 云手机')
+      return
+    }
+    setLoadingAction(`cloud-phone-${action}`)
+    try {
+      const res = await apiRequest<{ ok: boolean; serial?: string; message?: string }>(
+        'POST',
+        `/api/bit/mcp/phones/${action}`,
+        { phone_id: phoneId },
+      )
+      if (res.ok) {
+        message.success(res.message || '操作完成')
+        await loadMobileDevices()
+        await loadCloudPhones()
+      } else {
+        message.warning(res.message || '操作失败')
+      }
+    } catch (err: any) {
+      message.error(err.message)
     } finally {
       setLoadingAction(null)
     }
@@ -1022,6 +1181,41 @@ export function CollectorApp() {
             <Button size="small" onClick={() => openShopDrawer(record)}>
               编辑 / 账密
             </Button>
+            {state?.secrets_masked.has_bit_mcp_key && record.bit_seq > 0 && (
+              <Dropdown
+                trigger={['click']}
+                menu={{
+                  items: [
+                    {
+                      key: 'check-proxy',
+                      icon: <Wifi size={13} />,
+                      label: '检测代理连通与出口 IP',
+                    },
+                    {
+                      key: 'reset-state',
+                      icon: <RotateCcw size={13} />,
+                      label: '重置卡死窗口状态',
+                    },
+                    {
+                      key: 'clear-cache',
+                      icon: <Trash2 size={13} />,
+                      label: '清理缓存（保留扩展）',
+                    },
+                  ],
+                  onClick: ({ key }) =>
+                    handleBitMcpAction(key as 'check-proxy' | 'reset-state' | 'clear-cache', record),
+                }}
+              >
+                <Tooltip title="BitBrowser MCP 窗口工具">
+                  <Button
+                    size="small"
+                    type="text"
+                    loading={Boolean(loadingAction?.endsWith(`-${record.shop_key}`) && loadingAction.startsWith('mcp-'))}
+                    icon={<MoreHorizontal size={15} />}
+                  />
+                </Tooltip>
+              </Dropdown>
+            )}
             <Popconfirm
               title={`确认移除店铺 ${record.name}？`}
               description="仅从本地采集清单移除，不会删除服务器历史数据。"
@@ -1193,7 +1387,9 @@ export function CollectorApp() {
                   status={bitInfo.ok ? 'success' : 'default'}
                   text={
                     <span style={{ fontSize: 12, color: '#64748b' }}>
-                      {bitInfo.ok ? `BitBrowser 已连接（${bitInfo.profiles.length} 个窗口）` : '未检测到本地 BitBrowser'}
+                      {bitInfo.ok
+                        ? `BitBrowser${bitInfo.via_mcp ? ' MCP' : ''} 已连接（${bitInfo.profiles.length} 个窗口）`
+                        : '未检测到本地 BitBrowser'}
                     </span>
                   }
                 />
@@ -1229,6 +1425,17 @@ export function CollectorApp() {
             </Button>
             {activeTab === 'shops' && (
               <>
+                {state?.secrets_masked.has_bit_mcp_key && (
+                  <Tooltip title="通过 BitBrowser MCP 一键网格平铺当前打开的浏览器窗口（方便人工过滑块/扫码）">
+                    <Button
+                      icon={<LayoutGrid size={14} />}
+                      loading={loadingAction === 'arrange-win'}
+                      onClick={handleArrangeWindows}
+                    >
+                      平铺窗口
+                    </Button>
+                  </Tooltip>
+                )}
                 <Button loading={loadingAction === 'run-shops'} onClick={() => handleRunOnce(true, false)}>
                   采全店
                 </Button>
@@ -1644,6 +1851,76 @@ export function CollectorApp() {
                     {/* Clean 2-Row Settings Grid */}
                     <div className="industry-section">
                       <Row gutter={[16, 16]}>
+                        <Col xs={24} lg={12}>
+                          <div className="industry-field-label">
+                            执行设备（支持本机 USB 真机或 BitBrowser 云手机 MCP）
+                          </div>
+                          <Space.Compact style={{ width: '100%' }}>
+                            <Select
+                              style={{ width: '100%' }}
+                              value={mobileDraft.cloud_phone_id || '__usb__'}
+                              onChange={(val) =>
+                                setMobileDraft((prev) => ({
+                                  ...prev,
+                                  cloud_phone_id: val === '__usb__' ? '' : val,
+                                }))
+                              }
+                              options={[
+                                {
+                                  value: '__usb__',
+                                  label: readyPhone
+                                    ? `USB 本地真机（${readyPhone.model || readyPhone.serial}）`
+                                    : 'USB 本地真机（自动探测）',
+                                },
+                                ...cloudPhones.phones.map((p) => ({
+                                  value: p.id,
+                                  label: `云手机 · ${p.name}${p.running ? '（运行中）' : ''}`,
+                                })),
+                              ]}
+                            />
+                            <Button
+                              icon={<RefreshCw size={13} />}
+                              onClick={() => {
+                                loadMobileDevices()
+                                loadCloudPhones()
+                              }}
+                            />
+                          </Space.Compact>
+                          {!state?.secrets_masked.has_bit_mcp_key && (
+                            <Text type="secondary" style={{ fontSize: 11.5, display: 'block', marginTop: 4 }}>
+                              在「同步与定时」填入 BitBrowser MCP API Key 后，即可选择云手机自动开机并连 ADB。
+                            </Text>
+                          )}
+                        </Col>
+                        {mobileDraft.cloud_phone_id ? (
+                          <Col xs={24} lg={12}>
+                            <div className="industry-field-label">云手机生命周期控制（MCP）</div>
+                            <Space wrap size={8}>
+                              <Switch
+                                size="small"
+                                checked={mobileDraft.cloud_phone_auto_shutdown}
+                                onChange={(checked) =>
+                                  setMobileDraft((prev) => ({ ...prev, cloud_phone_auto_shutdown: checked }))
+                                }
+                              />
+                              <Text style={{ fontSize: 12.5, color: '#475569' }}>采完自动关机省费</Text>
+                              <Button
+                                size="small"
+                                loading={loadingAction === 'cloud-phone-adb-connect'}
+                                onClick={() => handleCloudPhoneAction('adb-connect')}
+                              >
+                                开机并连 ADB
+                              </Button>
+                              <Button
+                                size="small"
+                                loading={loadingAction === 'cloud-phone-shutdown'}
+                                onClick={() => handleCloudPhoneAction('shutdown')}
+                              >
+                                立即关机
+                              </Button>
+                            </Space>
+                          </Col>
+                        ) : null}
                         <Col xs={24} lg={14}>
                           <div className="industry-field-label">
                             关键词范围（留空 = 自动跨品类轮巡服务端词库）
@@ -2205,6 +2482,48 @@ export function CollectorApp() {
                   </Col>
                 </Row>
 
+                <Row gutter={18}>
+                  <Col xs={24} md={14}>
+                    <Form.Item
+                      name="bit_mcp_api_key"
+                      label={
+                        <Space size={8}>
+                          <span>BitBrowser MCP API Key (x-api-key)</span>
+                          {state?.secrets_masked.has_bit_mcp_key ? (
+                            <Tag color="success" style={{ marginInlineEnd: 0 }}>
+                              {mcpTestResult?.ok
+                                ? `MCP 已连通 · ${mcpTestResult.tool_count || 52} 工具`
+                                : `已配置 (${state.secrets_masked.bit_mcp_key_masked})`}
+                            </Tag>
+                          ) : (
+                            <Tag style={{ marginInlineEnd: 0 }}>未配置（可选）</Tag>
+                          )}
+                        </Space>
+                      }
+                      extra="填入比特浏览器 MCP 的 x-api-key（仅 0600 存本机），自动解锁：窗口卡死自愈、代理连通预检、窗口一键平铺、清缓存保扩展及云手机 ADB 行业采集。"
+                    >
+                      <Input.Password placeholder="粘贴 BitBrowser MCP x-api-key（留空保持不变）" />
+                    </Form.Item>
+                  </Col>
+                  <Col xs={24} md={10}>
+                    <Form.Item
+                      name="bit_mcp_url"
+                      label="BitBrowser MCP 地址（可选）"
+                      extra="默认自动推导为 <BitBrowser接口>/mcp"
+                    >
+                      <Space.Compact style={{ width: '100%' }}>
+                        <Input placeholder="http://127.0.0.1:54345/mcp" />
+                        <Button
+                          loading={loadingAction === 'test-bit-mcp'}
+                          onClick={handleTestBitMcp}
+                        >
+                          测 MCP
+                        </Button>
+                      </Space.Compact>
+                    </Form.Item>
+                  </Col>
+                </Row>
+
                 <Divider orientation="left" plain>
                   定时采集与窗口策略
                 </Divider>
@@ -2317,7 +2636,7 @@ export function CollectorApp() {
             >
               <div className="collector-log-box">
                 {filteredLogs.length === 0 ? (
-                  <div style={{ color: '#64748b', padding: '14px 0' }}>暂无匹配日志</div>
+                  <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无匹配日志" style={{ margin: '14px 0' }} />
                 ) : (
                   filteredLogs.map((l, idx) => (
                     <div className="collector-log-line" key={`${l.time}-${idx}`}>

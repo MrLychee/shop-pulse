@@ -611,6 +611,7 @@ class CollectorEngine:
 
                 runner = MobileIndustryRunner(
                     cfg=cfg,
+                    secrets=secrets,
                     client=client,
                     runtime_dir=self.runtime_dir,
                     logger=self.log,
