@@ -260,3 +260,45 @@ def test_web_ui_bit_mcp_settings_profiles_and_actions(tmp_path: Path):
     finally:
         ui_srv.shutdown()
         mcp_srv.shutdown()
+
+
+def test_bit_mcp_retries_429_rate_limit():
+    """Verify BitMcpClient transparently recovers from HTTP 429 rate-limit bursts."""
+    attempts = {"n": 0}
+
+    class Flaky429Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                self.send_response(429)
+                self.end_headers()
+                self.wfile.write(b'{"jsonrpc":"2.0","error":{"code":-32029,"message":"too frequent"}}')
+                return
+            raw = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": body.get("id", 1),
+                    "result": {"structuredContent": {"success": True, "data": ["a" * 32]}},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Flaky429Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        client = BitMcpClient(f"http://127.0.0.1:{srv.server_address[1]}/mcp", "k")
+        ids = client.opened_browser_ids()
+        assert ids == {"a" * 32}
+        assert attempts["n"] == 2
+    finally:
+        srv.shutdown()

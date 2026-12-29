@@ -969,7 +969,7 @@ export function CollectorApp() {
       title: '店铺与平台',
       dataIndex: 'name',
       key: 'name',
-      width: 310,
+      width: 255,
       render: (_, record) => {
         const pm = PLATFORM_META[record.platform] || {
           label: record.platform,
@@ -1004,14 +1004,14 @@ export function CollectorApp() {
       title: '运营组',
       dataIndex: 'team',
       key: 'team',
-      width: 110,
+      width: 92,
       render: (val) => <Text type="secondary">{val || '默认组'}</Text>,
     },
     {
       title: 'Bit 浏览器绑定',
       dataIndex: 'bit_seq',
       key: 'bit_seq',
-      width: 145,
+      width: 130,
       render: (_, record) => (
         <div>
           <Tag
@@ -1029,7 +1029,7 @@ export function CollectorApp() {
     {
       title: '本地自动重登凭据',
       key: 'credential',
-      width: 190,
+      width: 168,
       render: (_, record) => {
         const cred = state?.secrets_masked.credentials?.[record.credential_ref]
         if (cred?.has_password) {
@@ -1048,7 +1048,7 @@ export function CollectorApp() {
     {
       title: '同步状态',
       key: 'status',
-      width: 170,
+      width: 135,
       render: (_, record) => {
         const st = state?.status.shop_statuses?.[record.shop_key]
         const hold = state?.status.auth_guard?.[record.credential_ref]
@@ -1083,7 +1083,7 @@ export function CollectorApp() {
       title: '启用',
       dataIndex: 'enabled',
       key: 'enabled',
-      width: 72,
+      width: 64,
       render: (enabled: boolean, record) => (
         <Tooltip title="控制是否采集该店铺每日经营日报">
           <Switch
@@ -1097,7 +1097,7 @@ export function CollectorApp() {
     {
       title: '客服会话',
       key: 'chat',
-      width: 180,
+      width: 148,
       render: (_, record) => {
         const st = state?.status.chat_statuses?.[record.shop_key]
         const chatHold = state?.status.auth_guard?.[`chat:${record.credential_ref}`]
@@ -1143,7 +1143,8 @@ export function CollectorApp() {
       title: '操作',
       key: 'actions',
       align: 'right',
-      width: 280,
+      fixed: 'right',
+      width: 270,
       render: (_, record) => {
         const hold = state?.status.auth_guard?.[record.credential_ref]
         const chatHold = state?.status.auth_guard?.[`chat:${record.credential_ref}`]

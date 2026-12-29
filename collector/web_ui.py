@@ -6,6 +6,7 @@ import json
 import mimetypes
 import os
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -46,6 +47,15 @@ def create_console_server(
 ) -> ThreadingHTTPServer:
     if host not in ("127.0.0.1", "localhost"):
         raise ValueError("本地采集器控制台仅允许绑定本机回环地址 (127.0.0.1)")
+
+    no_proxy_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    profiles_cache_lock = threading.Lock()
+    profiles_cache: dict[str, Any] = {"ts": 0.0, "key": "", "data": None}
+
+    def _invalidate_profiles_cache() -> None:
+        with profiles_cache_lock:
+            profiles_cache["ts"] = 0.0
+            profiles_cache["data"] = None
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -107,6 +117,15 @@ def create_console_server(
         def _fetch_bit_profiles(self) -> dict[str, Any]:
             cfg, secrets = engine.current_config_and_secrets()
             mcp = BitMcpClient.from_config(cfg, secrets)
+            cache_key = f"{cfg.bit_api_url}|{cfg.bit_mcp_url}|{bool(mcp)}"
+            now_mono = time.monotonic()
+            with profiles_cache_lock:
+                if (
+                    profiles_cache["data"] is not None
+                    and profiles_cache["key"] == cache_key
+                    and (now_mono - profiles_cache["ts"]) < 3.0
+                ):
+                    return profiles_cache["data"]
             if mcp:
                 try:
                     raw_profiles = mcp.list_browsers()
@@ -128,13 +147,18 @@ def create_console_server(
                         )
                     items.sort(key=lambda x: x["seq"])
                     running_count = sum(1 for x in items if x["running"])
-                    return {
+                    res = {
                         "ok": True,
                         "via_mcp": True,
                         "mcp_url": mcp.url,
                         "profiles": items,
                         "running_count": running_count,
                     }
+                    with profiles_cache_lock:
+                        profiles_cache["ts"] = time.monotonic()
+                        profiles_cache["key"] = cache_key
+                        profiles_cache["data"] = res
+                    return res
                 except Exception as exc:
                     # Fall through to legacy local HTTP API if MCP endpoint is unreachable
                     mcp_err = str(exc)
@@ -150,7 +174,7 @@ def create_console_server(
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with no_proxy_opener.open(req, timeout=timeout) as resp:
                     return json.loads(resp.read().decode("utf-8"))
 
             try:
@@ -360,6 +384,7 @@ def create_console_server(
                         secrets_changed = True
                 if secrets_changed:
                     save_secrets(engine.secrets_path, secrets)
+                _invalidate_profiles_cache()
                 engine.log("info", f"已更新服务器与调度配置（目标：{cfg.server_url}）")
                 self._send_json(200, {"ok": True})
                 return
@@ -706,13 +731,18 @@ def create_console_server(
                 if not mcp:
                     self._send_json(400, {"error": "请先在「同步与定时」配置 BitBrowser MCP API Key"})
                     return
-                pid = self._resolve_mcp_profile_id(mcp, body)
-                if not pid:
-                    self._send_json(404, {"error": "未找到对应的 BitBrowser 窗口"})
-                    return
-                res = mcp.reset_browser_state(pid)
-                engine.log("info" if res["ok"] else "warn", f"MCP 重置窗口状态 ({pid[:8]}…): {res['message']}")
-                self._send_json(200, res)
+                try:
+                    pid = self._resolve_mcp_profile_id(mcp, body)
+                    if not pid:
+                        self._send_json(404, {"error": "未找到对应的 BitBrowser 窗口"})
+                        return
+                    res = mcp.reset_browser_state(pid)
+                    _invalidate_profiles_cache()
+                    engine.log("info" if res["ok"] else "warn", f"MCP 重置窗口状态 ({pid[:8]}…): {res['message']}")
+                    self._send_json(200, res)
+                except Exception as exc:
+                    engine.log("warn", f"MCP 重置窗口状态失败: {exc}")
+                    self._send_json(200, {"ok": False, "message": str(exc)})
                 return
 
             if path == "/api/bit/mcp/clear-cache":
@@ -721,13 +751,18 @@ def create_console_server(
                 if not mcp:
                     self._send_json(400, {"error": "请先在「同步与定时」配置 BitBrowser MCP API Key"})
                     return
-                pid = self._resolve_mcp_profile_id(mcp, body)
-                if not pid:
-                    self._send_json(404, {"error": "未找到对应的 BitBrowser 窗口"})
-                    return
-                res = mcp.clear_browser_cache([pid])
-                engine.log("info" if res["ok"] else "warn", f"MCP 清理缓存（保扩展）({pid[:8]}…): {res['message']}")
-                self._send_json(200, res)
+                try:
+                    pid = self._resolve_mcp_profile_id(mcp, body)
+                    if not pid:
+                        self._send_json(404, {"error": "未找到对应的 BitBrowser 窗口"})
+                        return
+                    res = mcp.clear_browser_cache([pid])
+                    _invalidate_profiles_cache()
+                    engine.log("info" if res["ok"] else "warn", f"MCP 清理缓存（保扩展）({pid[:8]}…): {res['message']}")
+                    self._send_json(200, res)
+                except Exception as exc:
+                    engine.log("warn", f"MCP 清理缓存失败: {exc}")
+                    self._send_json(200, {"ok": False, "message": str(exc)})
                 return
 
             if path == "/api/bit/mcp/check-proxy":
@@ -736,15 +771,16 @@ def create_console_server(
                 if not mcp:
                     self._send_json(400, {"error": "请先在「同步与定时」配置 BitBrowser MCP API Key"})
                     return
-                pid = self._resolve_mcp_profile_id(mcp, body)
-                if not pid:
-                    self._send_json(404, {"error": "未找到对应的 BitBrowser 窗口"})
-                    return
                 try:
+                    pid = self._resolve_mcp_profile_id(mcp, body)
+                    if not pid:
+                        self._send_json(404, {"error": "未找到对应的 BitBrowser 窗口"})
+                        return
                     res = mcp.check_profile_proxy(pid)
                     engine.log("info" if res["ok"] else "warn", f"MCP 代理检测 ({pid[:8]}…): {res['message']}")
                     self._send_json(200, res)
                 except Exception as exc:
+                    engine.log("warn", f"MCP 代理检测失败: {exc}")
                     self._send_json(200, {"ok": False, "message": str(exc)})
                 return
 
@@ -760,9 +796,13 @@ def create_console_server(
                     if isinstance(raw_seqs, list)
                     else None
                 )
-                res = mcp.arrange_windows(seq_list)
-                engine.log("info" if res["ok"] else "warn", f"MCP 窗口网格平铺: {res['message']}")
-                self._send_json(200, res)
+                try:
+                    res = mcp.arrange_windows(seq_list)
+                    engine.log("info" if res["ok"] else "warn", f"MCP 窗口网格平铺: {res['message']}")
+                    self._send_json(200, res)
+                except Exception as exc:
+                    engine.log("warn", f"MCP 窗口排布失败: {exc}")
+                    self._send_json(200, {"ok": False, "message": str(exc)})
                 return
 
             if path == "/api/bit/mcp/phones/adb-connect":
@@ -775,9 +815,13 @@ def create_console_server(
                 if not phone_id:
                     self._send_json(400, {"error": "请先选择一台云手机"})
                     return
-                res = mcp.connect_cloud_phone_adb(phone_id)
-                engine.log("info" if res["ok"] else "warn", f"MCP 云手机 ADB 连接: {res['message']}")
-                self._send_json(200, res)
+                try:
+                    res = mcp.connect_cloud_phone_adb(phone_id)
+                    engine.log("info" if res["ok"] else "warn", f"MCP 云手机 ADB 连接: {res['message']}")
+                    self._send_json(200, res)
+                except Exception as exc:
+                    engine.log("warn", f"MCP 云手机 ADB 连接失败: {exc}")
+                    self._send_json(200, {"ok": False, "serial": "", "message": str(exc)})
                 return
 
             if path == "/api/bit/mcp/phones/shutdown":
@@ -790,9 +834,13 @@ def create_console_server(
                 if not phone_id:
                     self._send_json(400, {"error": "请先选择一台云手机"})
                     return
-                res = mcp.shutdown_phone(phone_id)
-                engine.log("info" if res["ok"] else "warn", f"MCP 关闭云手机: {res['message']}")
-                self._send_json(200, res)
+                try:
+                    res = mcp.shutdown_phone(phone_id)
+                    engine.log("info" if res["ok"] else "warn", f"MCP 关闭云手机: {res['message']}")
+                    self._send_json(200, res)
+                except Exception as exc:
+                    engine.log("warn", f"MCP 关闭云手机失败: {exc}")
+                    self._send_json(200, {"ok": False, "message": str(exc)})
                 return
 
             if path == "/api/actions/run-once":

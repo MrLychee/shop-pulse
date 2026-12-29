@@ -24,15 +24,51 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
 from .config import CollectorConfig, SecretsStore
 
-_PHONE_MIN_INTERVAL = 1.05
-_GENERAL_MIN_INTERVAL = 0.22
+_PHONE_MIN_INTERVAL = 1.10
+_GENERAL_MIN_INTERVAL = 0.24
 _HOST_PORT_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}:\d{2,5}\b")
 _DOMAIN_PORT_RE = re.compile(r"\b[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}:\d{2,5}\b")
+
+# Process-global per-(url, bucket) pacing so concurrent requests / multiple
+# BitMcpClient instances never breach BitBrowser's 5 req/s (general) or 1 req/s (phone) limits.
+_PACE_REGISTRY_LOCK = threading.Lock()
+_PACE_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_PACE_LAST_TS: dict[tuple[str, str], float] = {}
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _is_loopback_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _urlopen(req: urllib.request.Request, *, timeout: float):
+    if _is_loopback_url(req.full_url):
+        return _NO_PROXY_OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _pace_global(url: str, *, is_phone: bool) -> None:
+    bucket = "phone" if is_phone else "general"
+    key = (url, bucket)
+    min_interval = _PHONE_MIN_INTERVAL if is_phone else _GENERAL_MIN_INTERVAL
+    with _PACE_REGISTRY_LOCK:
+        lock = _PACE_LOCKS.setdefault(key, threading.Lock())
+    with lock:
+        last = _PACE_LAST_TS.get(key, 0.0)
+        gap = min_interval - (time.monotonic() - last)
+        if gap > 0:
+            time.sleep(gap)
+        _PACE_LAST_TS[key] = time.monotonic()
 
 
 class BitMcpError(RuntimeError):
@@ -137,10 +173,6 @@ class BitMcpClient:
         self.timeout = timeout
         self._id_lock = threading.Lock()
         self._req_id = 0
-        self._phone_pace_lock = threading.Lock()
-        self._general_pace_lock = threading.Lock()
-        self._last_phone_ts = 0.0
-        self._last_general_ts = 0.0
         self._session_id: str | None = None
 
     @classmethod
@@ -166,18 +198,7 @@ class BitMcpClient:
             return self._req_id
 
     def _pace(self, *, is_phone: bool) -> None:
-        if is_phone:
-            with self._phone_pace_lock:
-                gap = _PHONE_MIN_INTERVAL - (time.monotonic() - self._last_phone_ts)
-                if gap > 0:
-                    time.sleep(gap)
-                self._last_phone_ts = time.monotonic()
-        else:
-            with self._general_pace_lock:
-                gap = _GENERAL_MIN_INTERVAL - (time.monotonic() - self._last_general_ts)
-                if gap > 0:
-                    time.sleep(gap)
-                self._last_general_ts = time.monotonic()
+        _pace_global(self.url, is_phone=is_phone)
 
     def _rpc(
         self,
@@ -186,54 +207,73 @@ class BitMcpClient:
         *,
         timeout: float | None = None,
         is_phone: bool = False,
+        max_retries: int = 2,
     ) -> dict[str, Any]:
-        self._pace(is_phone=is_phone)
-        payload = {
-            "jsonrpc": "2.0",
-            "id": self._next_id(),
-            "method": method,
-            "params": params if params is not None else {},
-        }
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json, text/event-stream",
-            "x-api-key": self.api_key,
-        }
-        if self._session_id:
-            headers["mcp-session-id"] = self._session_id
-        req = urllib.request.Request(
-            self.url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
-                sid = resp.headers.get("mcp-session-id")
-                if sid:
-                    self._session_id = sid.strip()
-                raw = resp.read()
-                ct = resp.headers.get("Content-Type") or ""
-        except urllib.error.HTTPError as exc:
-            body_preview = ""
+        last_exc: Exception | None = None
+        for attempt in range(max_retries + 1):
+            self._pace(is_phone=is_phone)
+            payload = {
+                "jsonrpc": "2.0",
+                "id": self._next_id(),
+                "method": method,
+                "params": params if params is not None else {},
+            }
+            headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "x-api-key": self.api_key,
+            }
+            if self._session_id:
+                headers["mcp-session-id"] = self._session_id
+            req = urllib.request.Request(
+                self.url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
             try:
-                body_preview = exc.read().decode("utf-8", errors="replace")[:200]
-            except Exception:
-                pass
-            if exc.code in (401, 403):
-                raise BitMcpError("BitBrowser MCP 鉴权失败（x-api-key 无效或未开启 MCP 权限）") from exc
-            raise BitMcpError(f"BitBrowser MCP HTTP {exc.code}: {body_preview or exc.reason}") from exc
-        except urllib.error.URLError as exc:
-            raise BitMcpError(f"无法连接 BitBrowser MCP ({self.url}): {exc.reason}") from exc
-        except Exception as exc:
-            raise BitMcpError(f"BitBrowser MCP 请求异常: {exc}") from exc
+                with _urlopen(req, timeout=timeout or self.timeout) as resp:
+                    sid = resp.headers.get("mcp-session-id")
+                    if sid:
+                        self._session_id = sid.strip()
+                    raw = resp.read()
+                    ct = resp.headers.get("Content-Type") or ""
+            except urllib.error.HTTPError as exc:
+                body_preview = ""
+                try:
+                    body_preview = exc.read().decode("utf-8", errors="replace")[:200]
+                except Exception:
+                    pass
+                if exc.code in (401, 403):
+                    raise BitMcpError("BitBrowser MCP 鉴权失败（x-api-key 无效或未开启 MCP 权限）") from exc
+                if exc.code == 429 and attempt < max_retries:
+                    time.sleep((1.2 if is_phone else 0.55) * (attempt + 1))
+                    continue
+                raise BitMcpError(f"BitBrowser MCP HTTP {exc.code}: {body_preview or exc.reason}") from exc
+            except urllib.error.URLError as exc:
+                last_exc = exc
+                if attempt < max_retries and isinstance(exc.reason, (ConnectionResetError, TimeoutError)):
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise BitMcpError(f"无法连接 BitBrowser MCP ({self.url}): {exc.reason}") from exc
+            except Exception as exc:
+                last_exc = exc
+                if attempt < max_retries and "RemoteDisconnected" in type(exc).__name__:
+                    time.sleep(0.4 * (attempt + 1))
+                    continue
+                raise BitMcpError(f"BitBrowser MCP 请求异常: {exc}") from exc
 
-        msg = _parse_mcp_payload(raw, ct)
-        if "error" in msg and msg["error"]:
-            err = msg["error"]
-            detail = err.get("message") if isinstance(err, dict) else str(err)
-            raise BitMcpError(f"BitBrowser MCP RPC 错误: {detail}")
-        return msg.get("result") or {}
+            msg = _parse_mcp_payload(raw, ct)
+            if "error" in msg and msg["error"]:
+                err = msg["error"]
+                err_code = err.get("code") if isinstance(err, dict) else None
+                detail = err.get("message") if isinstance(err, dict) else str(err)
+                if (err_code == -32029 or "频繁" in str(detail) or "frequent" in str(detail).lower()) and attempt < max_retries:
+                    time.sleep((1.2 if is_phone else 0.55) * (attempt + 1))
+                    continue
+                raise BitMcpError(f"BitBrowser MCP RPC 错误: {detail}")
+            return msg.get("result") or {}
+        raise BitMcpError(f"BitBrowser MCP 请求重试后仍失败: {last_exc}")
 
     def ping(self) -> dict[str, Any]:
         """Verify connectivity, API key auth, and tool catalog."""
