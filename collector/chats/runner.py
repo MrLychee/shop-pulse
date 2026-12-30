@@ -12,6 +12,7 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from ..auth_flow import AuthGuard
+from ..bit_mcp import resolve_mcp_api_key
 from ..client import SyncClient
 from ..config import CollectorConfig, SecretsStore, ShopConfig
 from ..scheduler import BitLockManager
@@ -244,12 +245,15 @@ class ChatRunner:
             },
             ensure_ascii=False,
         )
+        bit_api_key, _ = resolve_mcp_api_key(self.secrets)
         env = {
             **os.environ,
             "BUSINESS_DAY": day,
             "OUTPUT_DIR": str(out_dir),
             "SHOP_CONFIG_JSON": shop_cfg_json,
         }
+        if bit_api_key:
+            env["BIT_API_KEY"] = bit_api_key
 
         creds = (
             self.secrets.credentials.get(shop.credential_ref)

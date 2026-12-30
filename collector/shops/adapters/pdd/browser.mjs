@@ -14,7 +14,9 @@ const request=async(url,opts={})=>{
  return r.json()
 }
 async function bit(action,data={}){
- const j=await request(bitApiUrl+'/browser/'+action,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)})
+ const apiKey=(process.env.BIT_API_KEY||process.env.BITBROWSER_MCP_API_KEY||'').trim()
+ const headers=apiKey?{'content-type':'application/json','x-api-key':apiKey}:{'content-type':'application/json'}
+ const j=await request(bitApiUrl+'/browser/'+action,{method:'POST',headers,body:JSON.stringify(data)})
  if(!j.success)throw new Halt('请确认比特客户端已登录，操作失败 '+action)
  return j.data
 }

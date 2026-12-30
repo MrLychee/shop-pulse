@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-from .bit_mcp import BitMcpClient, resolve_mcp_url
+from .bit_mcp import BitMcpClient, resolve_mcp_api_key, resolve_mcp_url
 from .config import (
     API_INTEL_CATALOG,
     ApiIntelProviderConfig,
@@ -166,12 +166,16 @@ def create_console_server(
                 mcp_err = ""
 
             base_url = cfg.bit_api_url.rstrip("/")
+            bit_api_key, _ = resolve_mcp_api_key(secrets)
 
             def _post(route: str, payload: dict[str, Any], timeout: float = 2.5) -> dict[str, Any]:
+                hdrs = {"Content-Type": "application/json"}
+                if bit_api_key:
+                    hdrs["x-api-key"] = bit_api_key
                 req = urllib.request.Request(
                     f"{base_url}{route}",
                     data=json.dumps(payload).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers=hdrs,
                     method="POST",
                 )
                 with no_proxy_opener.open(req, timeout=timeout) as resp:

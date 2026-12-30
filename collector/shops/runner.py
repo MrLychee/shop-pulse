@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..auth_flow import AuthGuard
-from ..bit_mcp import BitMcpClient
+from ..bit_mcp import BitMcpClient, resolve_mcp_api_key
 from ..client import SyncClient
 from ..config import CollectorConfig, SecretsStore, ShopConfig
 from ..scheduler import BitLockManager
@@ -116,12 +116,15 @@ class ShopRunner:
         creds = self.secrets.credentials.get(shop.credential_ref) if shop.credential_ref else None
         stdin_payload = json.dumps(creds, ensure_ascii=False) if creds else ""
 
+        bit_api_key, _ = resolve_mcp_api_key(self.secrets)
         env = {
             **os.environ,
             "BUSINESS_DAY": day,
             "OUTPUT_DIR": str(out_dir),
             "SHOP_CONFIG_JSON": shop_cfg_json,
         }
+        if bit_api_key:
+            env["BIT_API_KEY"] = bit_api_key
 
         self.log("info", f"开始采集店铺 {shop.name}（{shop.platform} · Bit {shop.bit_seq}）")
         mcp = BitMcpClient.from_config(self.cfg, self.secrets)
@@ -141,16 +144,20 @@ class ShopRunner:
             proc = _exec_adapter()
             # Self-healing via BitBrowser MCP: reset stuck opening/closing window state once and retry
             if proc.returncode == EXIT_BIT_UNAVAILABLE and mcp and shop.bit_seq > 0:
-                try:
-                    profile = mcp.find_browser_by_seq(shop.bit_seq)
-                    pid = str((profile or {}).get("id") or "")
-                    if pid:
-                        reset_res = mcp.reset_browser_state(pid)
-                        if reset_res.get("ok"):
-                            self.log("warn", f"Bit {shop.bit_seq} 窗口状态异常，已通过 MCP 自动重置并重试一次")
-                            proc = _exec_adapter()
-                except Exception:
-                    pass
+                first_err = ((proc.stderr or "") + " " + (proc.stdout or "")).lower()
+                if "频率" not in first_err and "frequent" not in first_err:
+                    try:
+                        profile = mcp.find_browser_by_seq(shop.bit_seq)
+                        pid = str((profile or {}).get("id") or "")
+                        if pid:
+                            reset_res = mcp.reset_browser_state(pid)
+                            if reset_res.get("ok"):
+                                self.log("warn", f"Bit {shop.bit_seq} 窗口状态异常，已通过 MCP 自动重置并重试一次")
+                                import time as _time
+                                _time.sleep(1.5)
+                                proc = _exec_adapter()
+                    except Exception:
+                        pass
 
         rc = proc.returncode
         err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()

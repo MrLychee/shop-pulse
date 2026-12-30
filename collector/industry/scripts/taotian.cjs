@@ -23,9 +23,11 @@ const localDay = (offset) =>
 const category = '沐浴桶/沐浴盆'
 const base = 'https://sycm.taobao.com/mc/free/'
 async function bit(op, body = {}) {
+  const apiKey = (process.env.BIT_API_KEY || process.env.BITBROWSER_MCP_API_KEY || '').trim()
+  const headers = apiKey ? { 'Content-Type': 'application/json', 'x-api-key': apiKey } : { 'Content-Type': 'application/json' }
   const response = await fetch(bitApiUrl + '/browser/' + op, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(15000),
   })

@@ -20,9 +20,11 @@ const autoOpen = process.env.AUTO_OPEN_WINDOW !== '0'
 const wait = (n) => new Promise((r) => setTimeout(r, n))
 const today = () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })
 async function bit(route, data = {}) {
+  const apiKey = (process.env.BIT_API_KEY || process.env.BITBROWSER_MCP_API_KEY || '').trim()
+  const headers = apiKey ? { 'Content-Type': 'application/json', 'x-api-key': apiKey } : { 'Content-Type': 'application/json' }
   const r = await fetch(bitApiUrl + '/browser/' + route, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify(data),
     signal: AbortSignal.timeout(15000),
   })

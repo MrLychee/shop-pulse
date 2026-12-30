@@ -261,3 +261,145 @@ def test_cached_auth_hold_does_not_trip_sibling_shops(tmp_path):
     assert called == ["douyin:a", "douyin:b"]
     by_key = {s["shop_key"]: s for s in res["shops"]}
     assert by_key["douyin:b"]["state"] == "完整"
+
+
+def test_open_bit_profile_forwards_x_api_key_header():
+    """Verify bit_login.mjs forwards BIT_API_KEY as x-api-key on /health and /browser/* calls."""
+    import os
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    seen_headers: list[tuple[str, str | None]] = []
+
+    class FakeBitHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            seen_headers.append((self.path, self.headers.get("x-api-key")))
+            if self.headers.get("x-api-key") != "test-local-token":
+                body = json.dumps({"success": False, "msg": "header.x-api-key验证失败"}).encode("utf-8")
+            elif self.path == "/health":
+                body = json.dumps({"success": True}).encode("utf-8")
+            elif self.path == "/browser/list":
+                body = json.dumps({"success": True, "data": {"list": [{"id": "pid1", "seq": 1, "name": "Demo"}]}}).encode("utf-8")
+            elif self.path == "/browser/pids/alive":
+                body = json.dumps({"success": True, "data": {"pid1": 12345}}).encode("utf-8")
+            elif self.path == "/browser/ports":
+                body = json.dumps({"success": True, "data": {"pid1": "9222"}}).encode("utf-8")
+            else:
+                body = json.dumps({"success": True, "data": {}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeBitHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        script = (
+            f"import {{ openBitProfile }} from {json.dumps(str(BIT_LOGIN_MJS))};\n"
+            f"const p = await openBitProfile({{ bitApiUrl: 'http://127.0.0.1:{port}', bitSeq: 1, autoOpen: false }});\n"
+            "console.log(JSON.stringify(p));\n"
+        )
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", script],
+            env={**os.environ, "BIT_API_KEY": "test-local-token"},
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert parsed["port"] == 9222
+        assert seen_headers and all(k == "test-local-token" for _, k in seen_headers)
+    finally:
+        srv.shutdown()
+
+
+def test_open_bit_profile_recovers_orphaned_cdp_port_from_devtools_file(tmp_path):
+    """When BitBrowser forgets an already-open Chrome window after restart, recover CDP port via DevToolsActivePort."""
+    import os
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    ws_path = "/devtools/browser/11111111-2222-3333-4444-555555555555"
+    open_called = []
+
+    class FakeCdpHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/json/version":
+                cdp_port = self.server.server_address[1]
+                body = json.dumps(
+                    {"webSocketDebuggerUrl": f"ws://127.0.0.1:{cdp_port}{ws_path}"}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+    class FakeBitHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            if self.path == "/health":
+                body = json.dumps({"success": True}).encode("utf-8")
+            elif self.path == "/browser/list":
+                body = json.dumps({"success": True, "data": {"list": [{"id": "orphan1", "seq": 1, "name": "Demo"}]}}).encode("utf-8")
+            elif self.path == "/browser/pids/alive":
+                body = json.dumps({"success": True, "data": {}}).encode("utf-8")
+            elif self.path == "/browser/ports":
+                body = json.dumps({"success": True, "data": {}}).encode("utf-8")
+            elif self.path == "/browser/open":
+                open_called.append(True)
+                body = json.dumps({"success": False, "msg": "打开窗口失败"}).encode("utf-8")
+            else:
+                body = json.dumps({"success": True, "data": {}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    cdp_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeCdpHandler)
+    bit_srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeBitHandler)
+    cdp_port = cdp_srv.server_address[1]
+    bit_port = bit_srv.server_address[1]
+    threading.Thread(target=cdp_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=bit_srv.serve_forever, daemon=True).start()
+
+    prof_dir = tmp_path / "orphan1"
+    prof_dir.mkdir(parents=True)
+    (prof_dir / "DevToolsActivePort").write_text(f"{cdp_port}\n{ws_path}\n", encoding="utf-8")
+
+    try:
+        script = (
+            f"import {{ openBitProfile }} from {json.dumps(str(BIT_LOGIN_MJS))};\n"
+            f"const p = await openBitProfile({{ bitApiUrl: 'http://127.0.0.1:{bit_port}', bitSeq: 1, autoOpen: true }});\n"
+            "console.log(JSON.stringify(p));\n"
+        )
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", script],
+            env={**os.environ, "BIT_CACHE_DIR": str(tmp_path)},
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert parsed["port"] == cdp_port
+        assert parsed["openedByUs"] is False
+        assert open_called == []
+    finally:
+        cdp_srv.shutdown()
+        bit_srv.shutdown()

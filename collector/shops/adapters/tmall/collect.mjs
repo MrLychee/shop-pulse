@@ -15,7 +15,9 @@ const bitSeq=Number(_cfg.bit_seq||4),bitName=_cfg.bit_name||'淘宝',bitApiUrl=_
 const envLabel='比特'+bitSeq+'号'
 const jobs={},assert=(v,msg)=>{if(!v)throw Error(msg)},stop=(msg,code=2)=>{throw Object.assign(Error(msg),{stop:true,code})}
 const api=async(path,data={})=>{
- const r=await (await fetch(bitApiUrl+'/browser/'+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data),signal:AbortSignal.timeout(30000)})).json()
+ const apiKey=(process.env.BIT_API_KEY||process.env.BITBROWSER_MCP_API_KEY||'').trim()
+ const headers=apiKey?{'Content-Type':'application/json','x-api-key':apiKey}:{'Content-Type':'application/json'}
+ const r=await (await fetch(bitApiUrl+'/browser/'+path,{method:'POST',headers,body:JSON.stringify(data),signal:AbortSignal.timeout(30000)})).json()
  if(!r.success)stop('比特客户端未登录或本机接口不可用')
  return r.data
 }

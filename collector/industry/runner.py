@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..auth_flow import AuthGuard
+from ..bit_mcp import resolve_mcp_api_key
 from ..client import SyncClient
 from ..config import CollectorConfig, SecretsStore
 from ..scheduler import BitLockManager
@@ -103,6 +104,7 @@ class IndustryRunner:
             creds = self.secrets.credentials.get(ch_cfg.credential_ref) if ch_cfg.credential_ref else None
             stdin_payload = json.dumps(creds, ensure_ascii=False) if creds else ""
 
+            bit_api_key, _ = resolve_mcp_api_key(self.secrets)
             if kind == "watch" or channel == "抖音":
                 script = SCRIPTS_DIR / "observe.cjs"
                 prod = task.get("product") or {"platform": channel}
@@ -137,6 +139,8 @@ class IndustryRunner:
                     "BIT_NAME": ch_cfg.bit_name,
                     "AUTO_OPEN_WINDOW": "1" if auto_open else "0",
                 }
+            if bit_api_key:
+                env["BIT_API_KEY"] = bit_api_key
 
             self.log("info", f"执行行业任务 {channel}/{kind}（target={target} · Bit {ch_cfg.bit_seq}）")
             with self.bit_locks.acquire(ch_cfg.bit_seq):

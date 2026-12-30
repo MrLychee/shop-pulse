@@ -9,6 +9,8 @@
  */
 
 import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 
 export const EXIT_OK = 0
@@ -56,11 +58,61 @@ export function readStdinCredentials() {
  * - Automatic /browser/closing/reset recovery when a dead window is stuck in closing/opening state
  * - Returns `openedByUs: true` when this call launched a previously closed window
  */
-export async function checkBitHealth(bitApiUrl = 'http://127.0.0.1:54345') {
+function bitHeaders(apiKey = '') {
+  const key = String(apiKey || process.env.BIT_API_KEY || process.env.BITBROWSER_MCP_API_KEY || '').trim()
+  return key ? { 'Content-Type': 'application/json', 'x-api-key': key } : { 'Content-Type': 'application/json' }
+}
+
+/**
+ * Recover a live local Chromium CDP port from BitBrowser's profile `DevToolsActivePort`
+ * when BitBrowser Desktop was restarted while browser windows remained open (causing
+ * `/browser/ports` to forget the running window and `/browser/open` to fail on profile lock).
+ * Verifies the exact `/devtools/browser/<uuid>` path against `/json/version` so stale or
+ * unrelated ports can never match.
+ */
+async function probeOrphanedBitCdpPort(baseApi, profileId) {
+  if (!profileId || !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(baseApi)) return null
+  const dirs = []
+  if (process.env.BIT_CACHE_DIR) dirs.push(process.env.BIT_CACHE_DIR)
+  const home = os.homedir()
+  if (process.platform === 'darwin') {
+    dirs.push(path.join(home, 'Library', 'Application Support', 'BitBrowser', 'BrowserCache'))
+  } else if (process.platform === 'win32') {
+    if (process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, 'BitBrowser', 'BrowserCache'))
+    if (process.env.LOCALAPPDATA) dirs.push(path.join(process.env.LOCALAPPDATA, 'BitBrowser', 'BrowserCache'))
+  } else {
+    dirs.push(path.join(home, '.config', 'BitBrowser', 'BrowserCache'))
+  }
+  for (const dir of dirs) {
+    const dtFile = path.join(dir, String(profileId), 'DevToolsActivePort')
+    let raw = ''
+    try {
+      raw = fs.readFileSync(dtFile, 'utf8')
+    } catch {
+      continue
+    }
+    const [portStr, wsPath] = raw.split(/\r?\n/).map((s) => s.trim())
+    const port = Number(portStr)
+    if (!Number.isInteger(port) || port < 1024 || port > 65535 || !wsPath || !wsPath.startsWith('/devtools/browser/')) {
+      continue
+    }
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) })
+      if (!res.ok) continue
+      const ver = await res.json().catch(() => null)
+      if (String(ver?.webSocketDebuggerUrl || '').endsWith(wsPath)) {
+        return port
+      }
+    } catch {}
+  }
+  return null
+}
+
+export async function checkBitHealth(bitApiUrl = 'http://127.0.0.1:54345', bitApiKey = '') {
   try {
     const res = await fetch(`${bitApiUrl.replace(/\/$/, '')}/health`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: bitHeaders(bitApiKey),
       body: '{}',
       signal: AbortSignal.timeout(5000),
     })
@@ -73,27 +125,43 @@ export async function checkBitHealth(bitApiUrl = 'http://127.0.0.1:54345') {
 
 export async function openBitProfile({
   bitApiUrl = 'http://127.0.0.1:54345',
+  bitApiKey = '',
   bitSeq,
   bitName = '',
   autoOpen = true,
   ignoreDefaultUrls = true,
 }) {
   const baseApi = bitApiUrl.replace(/\/$/, '')
-  const healthy = await checkBitHealth(baseApi)
+  const headers = bitHeaders(bitApiKey)
+  const healthy = await checkBitHealth(baseApi, bitApiKey)
   if (!healthy) {
     throw Object.assign(new Error('BitBrowser 客户端未启动或本地接口不可用（/health 失败）'), {
       code: EXIT_BIT_UNAVAILABLE,
     })
   }
 
+  let lastCallTs = 0
   const rawApi = async (route, body = {}) => {
-    const res = await fetch(`${baseApi}/browser/${route}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(30000),
-    })
-    return await res.json()
+    const isRateLimit = (res, data) =>
+      res?.status === 429 || /频率|frequent|too many/i.test(String(data?.msg || ''))
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const waitMs = 240 - (Date.now() - lastCallTs)
+      if (waitMs > 0) await wait(waitMs)
+      lastCallTs = Date.now()
+      const res = await fetch(`${baseApi}/browser/${route}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(30000),
+      })
+      const data = await res.json().catch(() => ({ success: false, msg: `HTTP ${res.status}` }))
+      if (!data?.success && isRateLimit(res, data) && attempt < 2) {
+        await wait((attempt + 1) * 1400)
+        continue
+      }
+      return data
+    }
+    return { success: false, msg: 'BitBrowser 接口请求过于频繁' }
   }
   const api = async (route, body = {}) => {
     const data = await rawApi(route, body)
@@ -119,14 +187,18 @@ export async function openBitProfile({
   }
   const profile = matches[0]
 
-  // Check both live PIDs and debugging ports so stale port entries don't fool us
-  const [aliveMap, ports] = await Promise.all([
-    rawApi('pids/alive', { ids: [profile.id] }).then((r) => (r?.success ? r.data || {} : {})).catch(() => ({})),
-    api('ports'),
-  ])
+  // Check both live PIDs and debugging ports sequentially (respecting BitBrowser 5 req/s cap)
+  const aliveMap = await rawApi('pids/alive', { ids: [profile.id] })
+    .then((r) => (r?.success ? r.data || {} : {}))
+    .catch(() => ({}))
+  const ports = await api('ports')
   const isAlive = Boolean(aliveMap && aliveMap[profile.id])
   let port = isAlive && ports ? ports[profile.id] : null
   let openedByUs = false
+
+  if (!port) {
+    port = await probeOrphanedBitCdpPort(baseApi, profile.id)
+  }
 
   if (!port) {
     if (!autoOpen) {
@@ -135,6 +207,7 @@ export async function openBitProfile({
       })
     }
     const openBody = { id: profile.id, queue: true, ignoreDefaultUrls: Boolean(ignoreDefaultUrls) }
+    await wait(350)
     let openRes = await rawApi('open', openBody)
     if (!openRes?.success && /打开中|关闭中|opening|closing/i.test(String(openRes?.msg || ''))) {
       // Confirm no live process exists before resetting stale closing state per BitBrowser docs
@@ -167,6 +240,7 @@ export async function openBitProfile({
  */
 export async function closeBitProfileIfOwned({
   bitApiUrl = 'http://127.0.0.1:54345',
+  bitApiKey = '',
   profile,
   cooldownMs = 5200,
 }) {
@@ -175,7 +249,7 @@ export async function closeBitProfileIfOwned({
   try {
     await fetch(`${baseApi}/browser/close`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: bitHeaders(bitApiKey),
       body: JSON.stringify({ id: profile.id }),
       signal: AbortSignal.timeout(15000),
     })
