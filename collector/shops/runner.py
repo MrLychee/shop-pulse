@@ -125,6 +125,8 @@ class ShopRunner:
         }
         if bit_api_key:
             env["BIT_API_KEY"] = bit_api_key
+        if force:
+            env["FORCE_COLLECT"] = "1"
 
         self.log("info", f"开始采集店铺 {shop.name}（{shop.platform} · Bit {shop.bit_seq}）")
         mcp = BitMcpClient.from_config(self.cfg, self.secrets)

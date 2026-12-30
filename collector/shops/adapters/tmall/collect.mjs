@@ -441,7 +441,8 @@ const load=k=>JSON.parse(fs.readFileSync(file(k)))
 function save(k,d){fs.writeFileSync(file(k)+'.tmp',JSON.stringify(d,null,2)+'\n');fs.renameSync(file(k)+'.tmp',file(k))}
 const index=fs.existsSync(file('任务'))?load('任务'):{店铺:name,浏览器环境:envLabel,官方店号:null,平台:'tmall',业务日:day,开始时间:now(),任务:{}}
 assert(index.业务日===day&&index.店铺===name,'归档日期或店铺不符')
-const todo=keys.filter(k=>!index.任务[k]?.完成||!fs.existsSync(file(k)))
+const forceCollect=process.env.FORCE_COLLECT==='1'||process.env.FORCE_COLLECT==='true'
+const todo=keys.filter(k=>forceCollect||!index.任务[k]?.完成||!fs.existsSync(file(k)))
 if(!todo.length){console.log('昨日已采，不再访问商家后台');report(dir);process.exit()}
 const lockFile=dir+'/.running'
 fs.writeFileSync(lockFile,String(process.pid),{flag:'wx'})

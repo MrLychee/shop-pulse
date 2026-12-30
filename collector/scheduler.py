@@ -77,6 +77,10 @@ class CollectorEngine:
         self._chat_lock = threading.Lock()
         self._mobile_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._queue_lock = threading.Lock()
+        self._queue_cv = threading.Condition(self._queue_lock)
+        self._manual_queue: deque[dict[str, Any]] = deque()
+        self._queue_worker: threading.Thread | None = None
         self._logs: deque[dict[str, str]] = deque(maxlen=300)
 
         self.running_task: str = ""
@@ -667,28 +671,18 @@ class CollectorEngine:
     def _maybe_run_bit_keywords(self, now: datetime | None = None) -> bool:
         """Explicit PC opt-in and server approval. No fallback on mobile authentication failures."""
         cfg, _ = self.current_config_and_secrets()
-        if (
-            not cfg.industry.enabled
-            or not cfg.industry.bit_keyword_schedule
-            or cfg.mobile_industry.enabled
-            or not self.last_heartbeat_ok
-            or self.server_industry_enabled is not True
-            or self._paused.is_set()
-            or self._stop.is_set()
-            or self.running_chat_task
-            or self.running_mobile_task
-            or self.running_task
-            or not any(ch.enabled for ch in cfg.industry.channels.values())
-        ):
+        if (not cfg.industry_enabled or not cfg.bit_keyword_schedule or cfg.mobile_industry.enabled
+                or not self.last_heartbeat_ok or self.server_industry_enabled is not True
+                or self._paused.is_set() or self._stop.is_set()
+                or self.running_chat_task or self.running_mobile_task or self.running_task
+                or not any(ch.enabled for ch in cfg.industry_channels.values())):
             return False
-        tz = ZoneInfo(cfg.schedule.timezone)
+        tz = ZoneInfo("Asia/Shanghai")
         local = (now or datetime.now(tz)).astimezone(tz)
         if not "1000" <= local.strftime("%H%M") < min(cfg.schedule.cutoff_hhmm, "2355"):
             return False
         tick = time.monotonic()
-        if self._last_bit_poll is not None and tick - self._last_bit_poll < max(
-            cfg.schedule.poll_interval_seconds, 600
-        ):
+        if self._last_bit_poll is not None and tick - self._last_bit_poll < max(cfg.schedule.poll_interval_seconds, 600):
             return False
         self._last_bit_poll = tick
         result = self.run_once(run_shops=False, run_industry=True, manual=False)
@@ -730,8 +724,166 @@ class CollectorEngine:
         self._hb_thread.start()
         self._thread.start()
 
+    def _manual_task_label(
+        self,
+        kind: str,
+        *,
+        run_shops: bool = True,
+        run_industry: bool = True,
+        shop_key: str | None = None,
+    ) -> str:
+        shop_name = shop_key or ""
+        if shop_key:
+            try:
+                cfg, _ = self.current_config_and_secrets()
+                for s in cfg.shops:
+                    if s.shop_key == shop_key:
+                        shop_name = s.name or shop_key
+                        break
+            except Exception:
+                pass
+        if kind == "run_chats":
+            return f"聊天补采·{shop_name}" if shop_key else "全店客服聊天"
+        if shop_key:
+            return f"单店补采·{shop_name}"
+        if run_shops:
+            return "全店日报+聊天"
+        if run_industry:
+            return "行业采集"
+        return "手动采集"
+
+    def enqueue_manual_task(
+        self,
+        kind: str,
+        *,
+        run_shops: bool = True,
+        run_industry: bool = True,
+        shop_key: str | None = None,
+        day: str | None = None,
+        force: bool = False,
+        reset_checkpoint: bool = False,
+    ) -> dict[str, Any]:
+        """Queue a manual collection request so clicks during an active job run sequentially instead of being dropped."""
+        label = self._manual_task_label(
+            kind, run_shops=run_shops, run_industry=run_industry, shop_key=shop_key
+        )
+        dedup_key = (kind, bool(run_shops), bool(run_industry), shop_key or "", day or "")
+        item = {
+            "kind": kind,
+            "run_shops": bool(run_shops),
+            "run_industry": bool(run_industry),
+            "shop_key": shop_key or None,
+            "day": day or None,
+            "force": bool(force),
+            "reset_checkpoint": bool(reset_checkpoint),
+            "label": label,
+            "dedup_key": dedup_key,
+        }
+        with self._queue_cv:
+            for idx, existing in enumerate(self._manual_queue):
+                if existing["dedup_key"] == dedup_key:
+                    running = self.running_task or self.running_chat_task
+                    return {
+                        "ok": True,
+                        "started": False,
+                        "queued": True,
+                        "duplicate": True,
+                        "position": idx + 1,
+                        "queue_size": len(self._manual_queue),
+                        "running": running,
+                        "label": label,
+                    }
+            running = self.running_task or self.running_chat_task
+            is_busy = bool(running or self._run_lock.locked() or self._chat_lock.locked() or len(self._manual_queue) > 0)
+            self._manual_queue.append(item)
+            pos = len(self._manual_queue)
+            if not self._queue_worker or not self._queue_worker.is_alive():
+                self._queue_worker = threading.Thread(
+                    target=self._manual_queue_loop,
+                    daemon=True,
+                    name="collector-manual-queue",
+                )
+                self._queue_worker.start()
+            self._queue_cv.notify()
+        if is_busy:
+            self.log("info", f"已加入待执行队列（第 {pos} 位）：{label}（当前执行中：{running or '后台任务'}）")
+        return {
+            "ok": True,
+            "started": not is_busy,
+            "queued": is_busy,
+            "duplicate": False,
+            "position": pos,
+            "queue_size": pos,
+            "running": running,
+            "label": label,
+        }
+
+    def _run_chat_batches(
+        self,
+        *,
+        day: str | None = None,
+        shop_key: str | None = None,
+        force: bool = False,
+        reset_checkpoint: bool = False,
+        manual: bool = True,
+    ) -> None:
+        for round_idx in range(6):
+            res = self.run_chats_once(
+                day=day,
+                shop_key=shop_key,
+                force=force if round_idx == 0 else False,
+                reset_checkpoint=reset_checkpoint if round_idx == 0 else False,
+                manual=manual,
+            )
+            if not res.get("has_partial") or self._stop.is_set():
+                break
+            self.log("info", f"客服聊天仍有分批剩余，8 秒后继续第 {round_idx + 2} 批续采")
+            self._stop.wait(8)
+
+    def _manual_queue_loop(self) -> None:
+        while not self._stop.is_set():
+            with self._queue_cv:
+                while not self._manual_queue and not self._stop.is_set():
+                    self._queue_cv.wait(timeout=1.0)
+                if self._stop.is_set():
+                    return
+                # Keep front item visible in queued_tasks until active job finishes
+                if self._run_lock.locked() or self._chat_lock.locked():
+                    self._queue_cv.wait(timeout=0.5)
+                    continue
+                item = self._manual_queue.popleft()
+            try:
+                if item["kind"] == "run_once":
+                    self.run_once(
+                        run_shops=item["run_shops"],
+                        run_industry=item["run_industry"],
+                        shop_key=item["shop_key"],
+                        day=item["day"],
+                        force=item["force"],
+                        manual=True,
+                    )
+                    if item["run_shops"] and not self._stop.is_set():
+                        self._run_chat_batches(
+                            day=item["day"],
+                            shop_key=item["shop_key"],
+                            force=item["force"],
+                            manual=True,
+                        )
+                elif item["kind"] == "run_chats":
+                    self._run_chat_batches(
+                        day=item["day"],
+                        shop_key=item["shop_key"],
+                        force=item["force"],
+                        reset_checkpoint=item["reset_checkpoint"],
+                        manual=True,
+                    )
+            except Exception as exc:
+                self.log("error", f"队列任务执行异常（{item['label']}）: {exc}")
+
     def stop(self) -> None:
         self._stop.set()
+        with self._queue_cv:
+            self._queue_cv.notify_all()
 
     def set_paused(self, paused: bool) -> None:
         if paused:
@@ -744,6 +896,11 @@ class CollectorEngine:
     def status_snapshot(self) -> dict[str, Any]:
         cfg, secrets = self.current_config_and_secrets()
         client = self.make_client(cfg, secrets)
+        with self._queue_lock:
+            queued = [
+                {"label": t["label"], "kind": t["kind"], "shop_key": t["shop_key"]}
+                for t in self._manual_queue
+            ]
         with self._state_lock:
             return {
                 "version": __version__,
@@ -754,6 +911,7 @@ class CollectorEngine:
                 "running_task": self.running_task,
                 "running_chat_task": self.running_chat_task,
                 "running_mobile_task": self.running_mobile_task,
+                "queued_tasks": queued,
                 "last_heartbeat_ok": self.last_heartbeat_ok,
                 "last_heartbeat_at": self.last_heartbeat_at,
                 "last_heartbeat_error": self.last_heartbeat_error,

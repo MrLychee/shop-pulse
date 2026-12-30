@@ -216,6 +216,7 @@ interface CollectorStateResponse {
     running_task: string
     running_chat_task?: string
     running_mobile_task?: string
+    queued_tasks?: Array<{ label: string; kind: string; shop_key?: string | null }>
     last_heartbeat_ok: boolean | null
     last_heartbeat_at: string | null
     last_heartbeat_error: string
@@ -863,20 +864,33 @@ export function CollectorApp() {
   const handleRunOnce = async (runShops: boolean, runIndustry: boolean, shopKey?: string) => {
     try {
       setLoadingAction(shopKey ? `run-${shopKey}` : runShops ? 'run-shops' : 'run-ind')
-      await apiRequest('POST', '/api/actions/run-once', {
+      const res = await apiRequest<{
+        ok: boolean
+        started?: boolean
+        queued?: boolean
+        duplicate?: boolean
+        position?: number
+        label?: string
+      }>('POST', '/api/actions/run-once', {
         run_shops: runShops,
         run_industry: runIndustry,
         shop_key: shopKey || undefined,
         force: Boolean(shopKey),
       })
-      message.success(
-        shopKey
-          ? `已触发 ${shopKey} 单店日报与关联客服聊天补采`
-          : runShops
-            ? '已在后台启动全店日报与关联客服聊天采集，可在「运行日志」查看实时进度'
-            : '已在后台启动行业采集，可在「运行日志」查看实时进度',
-      )
-      window.setTimeout(() => loadState(false), 1000)
+      if (res?.duplicate) {
+        message.info(`${res.label || shopKey || '该任务'} 已在待执行队列第 ${res.position || 1} 位，无需重复点击`)
+      } else if (res?.queued) {
+        message.info(`当前有任务执行中，${res.label || shopKey || '任务'} 已加入队列（第 ${res.position || 1} 位），完成后将自动执行`)
+      } else {
+        message.success(
+          shopKey
+            ? `已启动 ${res?.label || shopKey}（强制重新采集，完成后自动补采聊天）`
+            : runShops
+              ? '已在后台启动全店日报与关联客服聊天采集，可在「运行日志」查看实时进度'
+              : '已在后台启动行业采集，可在「运行日志」查看实时进度',
+        )
+      }
+      window.setTimeout(() => loadState(false), 600)
     } catch (err: any) {
       message.error(`启动失败：${err.message}`)
     } finally {
@@ -887,11 +901,25 @@ export function CollectorApp() {
   const handleRunChats = async (shopKey?: string) => {
     try {
       setLoadingAction(shopKey ? `chat-${shopKey}` : 'chat-all')
-      await apiRequest('POST', '/api/actions/run-chats', {
+      const res = await apiRequest<{
+        ok: boolean
+        started?: boolean
+        queued?: boolean
+        duplicate?: boolean
+        position?: number
+        label?: string
+      }>('POST', '/api/actions/run-chats', {
         shop_key: shopKey || undefined,
+        force: Boolean(shopKey),
       })
-      message.success(shopKey ? `已触发 ${shopKey} 昨日聊天采集` : '已在后台启动客服聊天采集，可在「运行日志」查看进度')
-      window.setTimeout(() => loadState(false), 1000)
+      if (res?.duplicate) {
+        message.info(`${res.label || shopKey || '聊天采集'} 已在待执行队列第 ${res.position || 1} 位，无需重复点击`)
+      } else if (res?.queued) {
+        message.info(`当前有任务执行中，${res.label || shopKey || '聊天采集'} 已加入队列（第 ${res.position || 1} 位），完成后将自动执行`)
+      } else {
+        message.success(shopKey ? `已启动 ${res?.label || shopKey}` : '已在后台启动客服聊天采集，可在「运行日志」查看进度')
+      }
+      window.setTimeout(() => loadState(false), 600)
     } catch (err: any) {
       message.error(`启动聊天采集失败：${err.message}`)
     } finally {
@@ -1378,6 +1406,11 @@ export function CollectorApp() {
                 <Tag color={state?.status.paused ? 'warning' : 'success'}>
                   {state?.status.paused ? '已暂停定时' : '定时运行中'}
                 </Tag>
+              )}
+              {(state?.status.queued_tasks?.length || 0) > 0 && (
+                <Tooltip title={`等待执行：${state!.status.queued_tasks!.map((q, i) => `${i + 1}. ${q.label}`).join(' → ')}`}>
+                  <Tag color="gold">排队中 · {state!.status.queued_tasks!.length}</Tag>
+                </Tooltip>
               )}
             </Space>
             <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>

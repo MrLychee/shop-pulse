@@ -666,23 +666,14 @@ def create_console_server(
                 shop_key = str(body.get("shop_key") or "").strip() or None
                 force = bool(body.get("force", False))
                 reset_checkpoint = bool(body.get("reset_checkpoint", False))
-
-                def _bg_chat() -> None:
-                    for round_idx in range(6):
-                        res = engine.run_chats_once(
-                            day=day,
-                            shop_key=shop_key,
-                            force=force if round_idx == 0 else False,
-                            reset_checkpoint=reset_checkpoint if round_idx == 0 else False,
-                            manual=True,
-                        )
-                        if not res.get("has_partial") or engine._stop.is_set():
-                            break
-                        engine.log("info", f"客服聊天仍有分批剩余，8 秒后继续第 {round_idx + 2} 批续采")
-                        engine._stop.wait(8)
-
-                threading.Thread(target=_bg_chat, daemon=True, name="collector-manual-chat").start()
-                self._send_json(200, {"ok": True, "started": True})
+                res = engine.enqueue_manual_task(
+                    "run_chats",
+                    day=day,
+                    shop_key=shop_key,
+                    force=force,
+                    reset_checkpoint=reset_checkpoint,
+                )
+                self._send_json(200, res)
                 return
 
             if path == "/api/actions/run-mobile":
@@ -851,30 +842,17 @@ def create_console_server(
                 run_shops = bool(body.get("run_shops", True))
                 run_industry = bool(body.get("run_industry", True))
                 shop_key = body.get("shop_key") or None
+                day = str(body.get("day") or "").strip() or None
                 force = bool(body.get("force", False))
-
-                def _bg() -> None:
-                    engine.run_once(
-                        run_shops=run_shops,
-                        run_industry=run_industry,
-                        shop_key=shop_key,
-                        force=force,
-                        manual=True,
-                    )
-                    if run_shops:
-                        for round_idx in range(6):
-                            res = engine.run_chats_once(
-                                shop_key=shop_key,
-                                force=force if round_idx == 0 else False,
-                                manual=True,
-                            )
-                            if not res.get("has_partial") or engine._stop.is_set():
-                                break
-                            engine.log("info", f"客服聊天仍有分批剩余，8 秒后继续第 {round_idx + 2} 批续采")
-                            engine._stop.wait(8)
-
-                threading.Thread(target=_bg, daemon=True, name="collector-manual-run").start()
-                self._send_json(200, {"ok": True, "started": True})
+                res = engine.enqueue_manual_task(
+                    "run_once",
+                    run_shops=run_shops,
+                    run_industry=run_industry,
+                    shop_key=shop_key,
+                    day=day,
+                    force=force,
+                )
+                self._send_json(200, res)
                 return
 
             self._send_json(404, {"error": "未找到接口"})

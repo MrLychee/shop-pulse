@@ -8,11 +8,12 @@ process.umask(0o077)
 const args=process.argv.slice(2)
 if(args[0]==='--full'){await import('./snapshot.mjs');process.exit()}
 if(args[0]==='--list'){console.log('昨日可采：'+Object.keys(daily).join(' '));process.exit()}
-const force=args.includes('--refresh'),given=args.filter(x=>x!=='--refresh')
+const force=args.includes('--refresh'),forceEnv=process.env.FORCE_COLLECT==='1'||process.env.FORCE_COLLECT==='true',given=args.filter(x=>x!=='--refresh')
 check(!force||given.length,'请指定昨日需要刷新的具体模块')
-const keys=[...new Set(given.length?given:Object.keys(daily))]
+const runYesterday=dateAt()
+const day=process.env.BUSINESS_DAY||runYesterday,isHistorical=day!==runYesterday,root=path.dirname(fileURLToPath(import.meta.url))
+const keys=[...new Set(given.length?given:(isHistorical?['交易','售后','推广','评价']:Object.keys(daily)))]
 check(keys.every(k=>Object.hasOwn(daily,k)),'不支持昨日筛选的模块，未启动采集。运行 --list 查看')
-const day=process.env.BUSINESS_DAY||dateAt(),root=path.dirname(fileURLToPath(import.meta.url))
 const dir=process.env.OUTPUT_DIR||path.join(root,'日报',shop,day)
 const now=()=>new Date(Date.now()+28800000).toISOString().slice(0,19).replace('T',' ')
 const lock=path.join(dir,'.running')
@@ -29,7 +30,7 @@ check(summary.业务日===day&&summary.店号===shop,'历史结果标识错误')
 function valid(k){
  try{let d=load(k);return d.业务日===day&&d.店号===shop&&d.完成===true&&Object.keys(d.数据).length>0&&summary.任务[k]?.完成===true}catch{return false}
 }
-const todo=keys.filter(k=>force||!valid(k))
+const todo=keys.filter(k=>force||forceEnv||!valid(k))
 console.log('业务日',day,'已跳过',keys.length-todo.length,'待采',todo.join(' ')||'无')
 if(!todo.length){
  if(!fs.existsSync(path.join(dir,'查看结果.html')))report(dir)
@@ -37,7 +38,7 @@ if(!todo.length){
  process.exit()
 }
 delete summary.中止
-const assertDay=()=>{if(dateAt()!==day)throw new Halt('北京时间跨日，停止混写')}
+const assertDay=()=>{if(dateAt()!==runYesterday)throw new Halt('北京时间跨日，停止混写')}
 let last=''
 try{
  await connect();last='/home'
