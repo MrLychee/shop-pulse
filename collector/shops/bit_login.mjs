@@ -364,6 +364,62 @@ function randBetween(lo, hi) {
   return min + Math.floor(Math.random() * (max - min + 1))
 }
 
+const US_PUNCT_VK = {
+  ')': [48, 'Digit0', 8],
+  '!': [49, 'Digit1', 8],
+  '@': [50, 'Digit2', 8],
+  '#': [51, 'Digit3', 8],
+  '$': [52, 'Digit4', 8],
+  '%': [53, 'Digit5', 8],
+  '^': [54, 'Digit6', 8],
+  '&': [55, 'Digit7', 8],
+  '*': [56, 'Digit8', 8],
+  '(': [57, 'Digit9', 8],
+  ';': [186, 'Semicolon', 0],
+  ':': [186, 'Semicolon', 8],
+  '=': [187, 'Equal', 0],
+  '+': [187, 'Equal', 8],
+  ',': [188, 'Comma', 0],
+  '<': [188, 'Comma', 8],
+  '-': [189, 'Minus', 0],
+  '_': [189, 'Minus', 8],
+  '.': [190, 'Period', 0],
+  '>': [190, 'Period', 8],
+  '/': [191, 'Slash', 0],
+  '?': [191, 'Slash', 8],
+  '`': [192, 'Backquote', 0],
+  '~': [192, 'Backquote', 8],
+  '[': [219, 'BracketLeft', 0],
+  '{': [219, 'BracketLeft', 8],
+  '\\': [220, 'Backslash', 0],
+  '|': [220, 'Backslash', 8],
+  ']': [221, 'BracketRight', 0],
+  '}': [221, 'BracketRight', 8],
+  "'": [222, 'Quote', 0],
+  '"': [222, 'Quote', 8],
+}
+
+function resolveUsKeySpec(ch) {
+  if (ch >= 'a' && ch <= 'z') {
+    const u = ch.toUpperCase()
+    return { vk: u.charCodeAt(0), code: `Key${u}`, modifiers: 0 }
+  }
+  if (ch >= 'A' && ch <= 'Z') {
+    return { vk: ch.charCodeAt(0), code: `Key${ch}`, modifiers: 8 }
+  }
+  if (ch >= '0' && ch <= '9') {
+    return { vk: ch.charCodeAt(0), code: `Digit${ch}`, modifiers: 0 }
+  }
+  if (ch === ' ') {
+    return { vk: 32, code: 'Space', modifiers: 0 }
+  }
+  const punct = US_PUNCT_VK[ch]
+  if (punct) {
+    return { vk: punct[0], code: punct[1], modifiers: punct[2] }
+  }
+  return null
+}
+
 /**
  * Create a native CDP input driver (isTrusted: true mouse move/click & char-by-char keyboard typing)
  * so account/password re-login behaves like a real human rather than instant value injection.
@@ -431,25 +487,32 @@ export function createCdpInputDriver(cdpCall, { getFrameOffset = null } = {}) {
       })
     },
     async typeChar(ch) {
-      const codePoint = ch.codePointAt(0) || 0
-      if (codePoint >= 0x20 && codePoint <= 0x7e) {
-        const vk = ch >= 'a' && ch <= 'z' ? ch.toUpperCase().charCodeAt(0) : codePoint
+      const spec = resolveUsKeySpec(ch)
+      if (spec) {
         await cdpCall('Input.dispatchKeyEvent', {
           type: 'rawKeyDown',
           key: ch,
-          windowsVirtualKeyCode: vk,
+          code: spec.code,
+          modifiers: spec.modifiers,
+          windowsVirtualKeyCode: spec.vk,
+          nativeVirtualKeyCode: spec.vk,
         })
         await cdpCall('Input.dispatchKeyEvent', {
           type: 'char',
           text: ch,
           unmodifiedText: ch,
           key: ch,
+          code: spec.code,
+          modifiers: spec.modifiers,
         })
         await wait(randBetween(18, 52))
         await cdpCall('Input.dispatchKeyEvent', {
           type: 'keyUp',
           key: ch,
-          windowsVirtualKeyCode: vk,
+          code: spec.code,
+          modifiers: spec.modifiers,
+          windowsVirtualKeyCode: spec.vk,
+          nativeVirtualKeyCode: spec.vk,
         })
       } else {
         await cdpCall('Input.insertText', { text: ch })
@@ -675,6 +738,25 @@ export async function attemptPasswordLogin(evalFn, platform, credentials, option
           await inputDriver.pressBackspace()
           await pause(180, 340)
         }
+        // Guarantee React/controlled input is completely empty before re-typing
+        await evalFn((sels) => {
+          const visible = (el) => {
+            if (!el) return false
+            const r = el.getBoundingClientRect()
+            return r.width > 0 && r.height > 0
+          }
+          for (const sel of sels) {
+            const el = [...document.querySelectorAll(sel)].find(visible)
+            if (el && el.value) {
+              el.focus()
+              const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')
+              proto?.set?.call(el, '')
+              el.dispatchEvent(new Event('input', { bubbles: true }))
+              return true
+            }
+          }
+          return false
+        }, selectors)
       }
       let burst = randBetween(4, 7)
       for (let i = 0; i < chars.length; i++) {
@@ -689,6 +771,31 @@ export async function attemptPasswordLogin(evalFn, platform, credentials, option
           }
         }
       }
+      // Verify typed value matches expected text (guards against autofill or focus loss)
+      await evalFn(
+        (sels, expected) => {
+          const visible = (el) => {
+            if (!el) return false
+            const r = el.getBoundingClientRect()
+            return r.width > 0 && r.height > 0
+          }
+          for (const sel of sels) {
+            const el = [...document.querySelectorAll(sel)].find(visible)
+            if (el) {
+              if (el.value !== expected) {
+                const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')
+                proto?.set?.call(el, expected)
+                el.dispatchEvent(new Event('input', { bubbles: true }))
+                el.dispatchEvent(new Event('change', { bubbles: true }))
+              }
+              return true
+            }
+          }
+          return false
+        },
+        selectors,
+        String(text),
+      )
       return true
     }
 

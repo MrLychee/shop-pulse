@@ -471,3 +471,40 @@ console.log(JSON.stringify({{ ...res, events }}));
     assert [(c["x"], c["y"]) for c in clicks] == [(221, 11), (221, 58)]
     typed = "".join(e["ch"] for e in res["events"] if e["op"] == "char")
     assert typed == "demo@example.com" + "pw"
+
+
+def test_cdp_input_driver_maps_punctuation_vk_codes_without_delete_collision():
+    """Verify '.' sends VK_OEM_PERIOD (190) instead of ASCII 46 (VK_DELETE), and '@', '-', '_' map accurately."""
+    script = f"""
+import {{ createCdpInputDriver }} from {json.dumps(str(BIT_LOGIN_MJS))};
+const calls = [];
+const driver = createCdpInputDriver(async (method, params) => {{
+  calls.push({{ method, params }});
+}});
+for (const ch of 'a.b@qq.com!#$%-_') {{
+  await driver.typeChar(ch);
+}}
+console.log(JSON.stringify(calls));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    calls = json.loads(proc.stdout.strip().splitlines()[-1])
+    key_downs = [c["params"] for c in calls if c["params"].get("type") == "rawKeyDown"]
+    by_key = {k["key"]: k for k in key_downs}
+    assert by_key["."]["windowsVirtualKeyCode"] == 190
+    assert by_key["."]["code"] == "Period"
+    assert by_key["@"]["windowsVirtualKeyCode"] == 50
+    assert by_key["@"]["modifiers"] == 8
+    assert by_key["-"]["windowsVirtualKeyCode"] == 189
+    assert by_key["_"]["windowsVirtualKeyCode"] == 189
+    assert by_key["_"]["modifiers"] == 8
+    # None of the ASCII punctuation chars may ever collide with VK_PRIOR(33)..VK_DELETE(46)
+    for k in key_downs:
+        if not k["key"].isalnum() and k["key"] != " ":
+            assert not (33 <= k["windowsVirtualKeyCode"] <= 47), k
