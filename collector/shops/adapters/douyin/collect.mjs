@@ -57,7 +57,7 @@ async function go(url){
  if(route){await guard();await humanWait(1000, 2200)}
  await call('Page.navigate',{url})
  await humanWait(2300, 3600)
- for(let i=0;i<15;i++){
+ for(let i=0;i<30;i++){
  const r=await state()
  if(r.url.replace(/\/$/,'')===url.replace(/\/$/,'')&&r.size>120){
  if(r.shop){route=r.url;await wait(650);return}

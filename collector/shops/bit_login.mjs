@@ -291,12 +291,24 @@ const LOGIN_SELECTORS = {
   },
 }
 
+function isRectInViewport(r) {
+  if (!r || r.width <= 0 || r.height <= 0) return false
+  const cx = r.x + r.width * 0.5
+  const cy = r.y + r.height * 0.5
+  const vw = Number(r.vw) || Infinity
+  const vh = Number(r.vh) || Infinity
+  return cx >= 1 && cy >= 1 && cx <= vw - 1 && cy <= vh - 1
+}
+
 /**
- * On Douyin's `fxg.jinritemai.com/login/common` "请选择店铺" screen, match and click
+ * On Douyin's `fxg.jinritemai.com/login/common` "请选择店铺" screen, match and select
  * the exact shop card (`index_roleItem` -> `index_introName`) by `targetShopName`.
+ * Note: Douyin's `index_roleItem` binds React `onMouseDown` (not `onClick`), so we must
+ * dispatch real CDP mousePressed/mouseReleased (or synthetic mousedown+mouseup+click).
  */
-export async function selectDouyinShop(evalFn, targetShopName) {
+export async function selectDouyinShop(evalFn, targetShopName, options = {}) {
   const target = String(targetShopName || '').trim()
+  const inputDriver = options?.inputDriver || null
   if (!target) {
     return { status: 'needs_manual_verify', message: '抖店进入「请选择店铺」页面但未配置目标平台店铺名称' }
   }
@@ -305,6 +317,11 @@ export async function selectDouyinShop(evalFn, targetShopName) {
     if (!body.includes('请选择店铺')) return { onPicker: false }
     const norm = (s) => String(s || '').replace(/\s+/g, '').trim()
     const want = norm(expected)
+    const rectOf = (el) => {
+      el.scrollIntoView({ block: 'center' })
+      const r = el.getBoundingClientRect()
+      return { x: r.x, y: r.y, width: r.width, height: r.height, vw: window.innerWidth, vh: window.innerHeight }
+    }
     const cards = [...document.querySelectorAll('div[class*="index_roleItem"]')]
     const available = []
     for (const card of cards) {
@@ -312,9 +329,7 @@ export async function selectDouyinShop(evalFn, targetShopName) {
       const title = (nameEl?.innerText || '').trim()
       if (title) available.push(title)
       if (title && norm(title) === want) {
-        card.scrollIntoView({ block: 'center' })
-        card.click()
-        return { onPicker: true, clicked: true, matched: title, available }
+        return { onPicker: true, found: true, matched: title, available, rect: rectOf(card) }
       }
     }
     // Fallback if Douyin renames CSS module class: match exact text node inside clickable ancestor
@@ -325,37 +340,112 @@ export async function selectDouyinShop(evalFn, targetShopName) {
         let cur = el
         for (let i = 0; i < 4 && cur; i++) {
           if (getComputedStyle(cur).cursor === 'pointer') {
-            cur.scrollIntoView({ block: 'center' })
-            cur.click()
-            return { onPicker: true, clicked: true, matched: t, available }
+            return { onPicker: true, found: true, matched: t, available, rect: rectOf(cur) }
           }
           cur = cur.parentElement
         }
       }
     }
-    return { onPicker: true, clicked: false, available }
+    return { onPicker: true, found: false, available }
   }, target)
 
   if (!pick?.onPicker) return { status: 'not_picker', message: '' }
-  if (!pick.clicked) {
+  if (!pick.found) {
     const names = (pick.available || []).join('、') || '无'
     return {
       status: 'needs_manual_verify',
       message: `抖店「请选择店铺」列表未找到「${target}」（当前可选：${names}）`,
     }
   }
-  await wait(3800)
-  const after = await evalFn(() => ({
-    url: location.href,
-    text: (document.body?.innerText || '').slice(0, 1200),
-  }))
-  if (CAPTCHA_OR_2FA_RE.test(after?.text || '') || /captcha|verify|punish/i.test(after?.url || '')) {
-    return { status: 'needs_manual_verify', message: '选择抖店店铺后触发验证，请在 Bit 窗口人工完成' }
+
+  if (inputDriver?.clickRect && isRectInViewport(pick.rect)) {
+    await inputDriver.clickRect(pick.rect)
+  } else {
+    // Dispatch mousedown/mouseup/click because Douyin's index_roleItem listens to React onMouseDown
+    await evalFn((expected) => {
+      const norm = (s) => String(s || '').replace(/\s+/g, '').trim()
+      const want = norm(expected)
+      const trigger = (el) => {
+        el.scrollIntoView({ block: 'center' })
+        const r = el.getBoundingClientRect()
+        const init = {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          button: 0,
+          buttons: 1,
+          clientX: r.left + r.width / 2,
+          clientY: r.top + r.height / 2,
+        }
+        el.dispatchEvent(new PointerEvent('pointerdown', init))
+        el.dispatchEvent(new MouseEvent('mousedown', init))
+        el.dispatchEvent(new PointerEvent('pointerup', { ...init, buttons: 0 }))
+        el.dispatchEvent(new MouseEvent('mouseup', { ...init, buttons: 0 }))
+        el.click()
+      }
+      for (const card of document.querySelectorAll('div[class*="index_roleItem"]')) {
+        const title = (card.querySelector('div[class*="index_introName"]')?.innerText || '').trim()
+        if (title && norm(title) === want) {
+          trigger(card)
+          return true
+        }
+      }
+      for (const el of document.querySelectorAll('*')) {
+        if (el.children.length) continue
+        if (norm(el.innerText || '') === want) {
+          let cur = el
+          for (let i = 0; i < 4 && cur; i++) {
+            if (getComputedStyle(cur).cursor === 'pointer') {
+              trigger(cur)
+              return true
+            }
+            cur = cur.parentElement
+          }
+        }
+      }
+      return false
+    }, target)
   }
-  if (/\/login\b|passport/i.test(after?.url || '')) {
-    return { status: 'needs_manual_verify', message: `已点击店铺「${target}」但仍停留在登录页，请人工确认` }
+
+  const pollMs = Number(options?.postSelectTimeoutMs) || 10000
+  const stepMs = Number(options?.postSelectIntervalMs) || 800
+  const initWait = Number(options?.initialSelectWaitMs) ?? 1800
+  if (initWait > 0) await wait(initWait)
+
+  const deadline = Date.now() + Math.max(0, pollMs - initWait)
+  let after = null
+  while (true) {
+    try {
+      after = await evalFn(() => ({
+        url: location.href,
+        text: (document.body?.innerText || '').slice(0, 1200),
+        hasVerifyIframe: [...document.querySelectorAll('iframe')].some((f) => {
+          const r = f.getBoundingClientRect()
+          return r.width > 0 && r.height > 0 && /verifycenter|captcha|baxia|punish|sec\.taobao/i.test(String(f.src || ''))
+        }),
+      }))
+    } catch {
+      if (Date.now() < deadline) {
+        await wait(stepMs)
+        continue
+      }
+      return { status: 'needs_manual_verify', message: `选择店铺「${target}」后页面跳转异常，请人工确认` }
+    }
+    if (
+      after?.hasVerifyIframe ||
+      CAPTCHA_OR_2FA_RE.test(after?.text || '') ||
+      /captcha|verify|punish/i.test(after?.url || '')
+    ) {
+      return { status: 'needs_manual_verify', message: '选择抖店店铺后触发验证，请在 Bit 窗口人工完成' }
+    }
+    if (after?.url && !/\/login\b|passport/i.test(after.url)) {
+      return { status: 'ok', message: `已自动选择抖店店铺「${pick.matched}」` }
+    }
+    if (Date.now() >= deadline) {
+      return { status: 'needs_manual_verify', message: `已点击店铺「${target}」但仍停留在登录页，请人工确认` }
+    }
+    await wait(stepMs)
   }
-  return { status: 'ok', message: `已自动选择抖店店铺「${pick.matched}」` }
 }
 
 function randBetween(lo, hi) {
@@ -536,7 +626,7 @@ export async function attemptPasswordLogin(evalFn, platform, credentials, option
 
   // 0. Douyin may already be on the post-login "请选择店铺" screen
   if (platform === 'douyin' && targetShopName) {
-    const picked = await selectDouyinShop(evalFn, targetShopName)
+    const picked = await selectDouyinShop(evalFn, targetShopName, { inputDriver })
     if (picked.status !== 'not_picker') return picked
   }
 
@@ -564,15 +654,6 @@ export async function attemptPasswordLogin(evalFn, platform, credentials, option
   const hasPasswordOption = Boolean(pre?.hasPwdInput) || spec.tabTexts.some((t) => preText.includes(t))
   if (CAPTCHA_OR_2FA_RE.test(preText) && !hasPasswordOption) {
     return { status: 'needs_manual_verify', message: '登录页要求滑块/短信/扫码验证，请人工在 Bit 窗口完成' }
-  }
-
-  const isRectInViewport = (r) => {
-    if (!r || r.width <= 0 || r.height <= 0) return false
-    const cx = r.x + r.width * 0.5
-    const cy = r.y + r.height * 0.5
-    const vw = Number(r.vw) || Infinity
-    const vh = Number(r.vh) || Infinity
-    return cx >= 1 && cy >= 1 && cx <= vw - 1 && cy <= vh - 1
   }
 
   // Natural initial viewing pause before interacting with the login form
@@ -991,7 +1072,7 @@ export async function attemptPasswordLogin(evalFn, platform, credentials, option
   while (true) {
     if (platform === 'douyin' && targetShopName) {
       try {
-        const picked = await selectDouyinShop(evalFn, targetShopName)
+        const picked = await selectDouyinShop(evalFn, targetShopName, { inputDriver })
         if (picked.status !== 'not_picker') return picked
       } catch {}
     }

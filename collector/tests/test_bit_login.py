@@ -508,3 +508,54 @@ console.log(JSON.stringify(calls));
     for k in key_downs:
         if not k["key"].isalnum() and k["key"] != " ":
             assert not (33 <= k["windowsVirtualKeyCode"] <= 47), k
+
+
+def test_select_douyin_shop_uses_cdp_mousedown_click():
+    """Douyin's index_roleItem binds React onMouseDown, so selectDouyinShop must use inputDriver.clickRect."""
+    script = f"""
+import {{ selectDouyinShop }} from {json.dumps(str(BIT_LOGIN_MJS))};
+const clicked = [];
+let selected = false;
+const inputDriver = {{
+  async clickRect(rect) {{ clicked.push(rect); selected = true; }},
+}};
+const evalFn = async (fn) => {{
+  const src = String(fn);
+  if (src.includes('index_roleItem') && src.includes('rectOf')) {{
+    return {{
+      onPicker: true,
+      found: true,
+      matched: '示例抖店旗舰店',
+      available: ['示例抖店旗舰店'],
+      rect: {{ x: 828, y: 353, width: 346, height: 86, vw: 1300, vh: 773 }},
+    }};
+  }}
+  if (src.includes('hasVerifyIframe')) {{
+    return {{
+      url: selected ? 'https://fxg.jinritemai.com/ffa/mshop/homepage/index' : 'https://fxg.jinritemai.com/login/common',
+      text: selected ? '抖店首页' : '请选择店铺',
+      hasVerifyIframe: false,
+    }};
+  }}
+  return null;
+}};
+const res = await selectDouyinShop(evalFn, '示例抖店旗舰店', {{
+  inputDriver,
+  initialSelectWaitMs: 5,
+  postSelectIntervalMs: 5,
+  postSelectTimeoutMs: 100,
+}});
+console.log(JSON.stringify({{ ...res, clicked }}));
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert parsed["status"] == "ok", parsed
+    assert len(parsed["clicked"]) == 1
+    assert parsed["clicked"][0]["x"] == 828 and parsed["clicked"][0]["y"] == 353
