@@ -503,6 +503,15 @@ export async function attemptPasswordLogin(evalFn, platform, credentials, option
     return { status: 'needs_manual_verify', message: '登录页要求滑块/短信/扫码验证，请人工在 Bit 窗口完成' }
   }
 
+  const isRectInViewport = (r) => {
+    if (!r || r.width <= 0 || r.height <= 0) return false
+    const cx = r.x + r.width * 0.5
+    const cy = r.y + r.height * 0.5
+    const vw = Number(r.vw) || Infinity
+    const vh = Number(r.vh) || Infinity
+    return cx >= 1 && cy >= 1 && cx <= vw - 1 && cy <= vh - 1
+  }
+
   // Natural initial viewing pause before interacting with the login form
   await pause(650, 1250)
 
@@ -521,16 +530,26 @@ export async function attemptPasswordLogin(evalFn, platform, credentials, option
         if (tab) {
           tab.scrollIntoView({ block: 'center' })
           const r = tab.getBoundingClientRect()
-          return { x: r.x, y: r.y, width: r.width, height: r.height }
+          return { x: r.x, y: r.y, width: r.width, height: r.height, vw: window.innerWidth, vh: window.innerHeight }
         }
       }
       return null
     }, spec.tabTexts)
 
     if (tabRect) {
-      if (inputDriver?.clickRect) {
+      let switchedViaCdp = false
+      if (inputDriver?.clickRect && isRectInViewport(tabRect)) {
         await inputDriver.clickRect(tabRect)
-      } else {
+        await pause(450, 750)
+        const hasPwdNow = await evalFn(() =>
+          [...document.querySelectorAll('input[type="password"]')].some((el) => {
+            const r = el.getBoundingClientRect()
+            return r.width > 0 && r.height > 0
+          }),
+        )
+        switchedViaCdp = Boolean(hasPwdNow)
+      }
+      if (!switchedViaCdp) {
         await evalFn((tabTexts) => {
           const visible = (el) => {
             if (!el) return false
@@ -548,8 +567,8 @@ export async function attemptPasswordLogin(evalFn, platform, credentials, option
           }
           return false
         }, spec.tabTexts)
+        await pause(600, 1050)
       }
-      await pause(600, 1050)
     }
   }
 
@@ -564,7 +583,15 @@ export async function attemptPasswordLogin(evalFn, platform, credentials, option
       if (!el) return null
       el.scrollIntoView({ block: 'center' })
       const r = el.getBoundingClientRect()
-      return { x: r.x, y: r.y, width: r.width, height: r.height, valLen: (el.value || '').length }
+      return {
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+        vw: window.innerWidth,
+        vh: window.innerHeight,
+        valLen: (el.value || '').length,
+      }
     }
     let userEl = null
     for (const sel of s.userSelectors) {
@@ -604,7 +631,27 @@ export async function attemptPasswordLogin(evalFn, platform, credentials, option
   const typeIntoField = async (fieldKind, selectors, rect, text, charDelayLo, charDelayHi) => {
     const chars = Array.from(String(text))
     if (inputDriver?.clickRect && inputDriver?.typeChar) {
-      await inputDriver.clickRect(rect)
+      if (isRectInViewport(rect)) {
+        await inputDriver.clickRect(rect)
+      } else {
+        // Clipped/tiled window (e.g. negative y): focus via DOM so CDP keystrokes still land inside the input
+        await evalFn((sels) => {
+          const visible = (el) => {
+            if (!el) return false
+            const r = el.getBoundingClientRect()
+            return r.width > 0 && r.height > 0
+          }
+          for (const sel of sels) {
+            const el = [...document.querySelectorAll(sel)].find(visible)
+            if (el) {
+              el.focus()
+              el.click()
+              return true
+            }
+          }
+          return false
+        }, selectors)
+      }
       await pause(180, 360)
       if (rect.valLen > 0) {
         await evalFn((sels) => {
@@ -741,16 +788,29 @@ export async function attemptPasswordLogin(evalFn, platform, credentials, option
       const box = [...document.querySelectorAll(sel)].find((el) => visible(el) && !el.checked)
       if (box) {
         const r = box.getBoundingClientRect()
-        return { x: r.x, y: r.y, width: r.width, height: r.height }
+        return { x: r.x, y: r.y, width: r.width, height: r.height, vw: window.innerWidth, vh: window.innerHeight }
       }
     }
     return null
   }, spec.agreeSelectors)
 
   if (agreeRect) {
-    if (inputDriver?.clickRect) {
+    let tickedViaCdp = false
+    if (inputDriver?.clickRect && isRectInViewport(agreeRect)) {
       await inputDriver.clickRect(agreeRect)
-    } else {
+      await pause(180, 320)
+      tickedViaCdp = await evalFn((agreeSelectors) => {
+        const visible = (el) => {
+          if (!el) return false
+          const r = el.getBoundingClientRect()
+          return r.width > 0 && r.height > 0
+        }
+        return !agreeSelectors.some((sel) =>
+          [...document.querySelectorAll(sel)].some((el) => visible(el) && !el.checked),
+        )
+      }, spec.agreeSelectors)
+    }
+    if (!tickedViaCdp) {
       await evalFn((agreeSelectors) => {
         const visible = (el) => {
           if (!el) return false
@@ -787,13 +847,13 @@ export async function attemptPasswordLogin(evalFn, platform, credentials, option
     if (!btn) return null
     btn.scrollIntoView({ block: 'center' })
     const r = btn.getBoundingClientRect()
-    return { x: r.x, y: r.y, width: r.width, height: r.height }
+    return { x: r.x, y: r.y, width: r.width, height: r.height, vw: window.innerWidth, vh: window.innerHeight }
   }, spec.submitTexts)
 
   if (!submitRect) {
     return { status: 'needs_manual_verify', message: '未找到登录提交按钮，请人工处理' }
   }
-  if (inputDriver?.clickRect) {
+  if (inputDriver?.clickRect && isRectInViewport(submitRect)) {
     await inputDriver.clickRect(submitRect)
   } else {
     await evalFn((submitTexts) => {
@@ -837,6 +897,10 @@ export async function attemptPasswordLogin(evalFn, platform, credentials, option
           const r = el.getBoundingClientRect()
           return r.width > 0 && r.height > 0
         }),
+        hasVerifyIframe: [...document.querySelectorAll('iframe')].some((f) => {
+          const r = f.getBoundingClientRect()
+          return r.width > 0 && r.height > 0 && /verifycenter|captcha|baxia|punish|sec\.taobao/i.test(String(f.src || ''))
+        }),
       }))
     } catch {
       // Transient execution-context-destroyed while top frame is navigating off login
@@ -855,6 +919,7 @@ export async function attemptPasswordLogin(evalFn, platform, credentials, option
       return { status: 'auth_failed', message: '账号或密码错误，已暂停自动重试，请在控制台核对密码' }
     }
     if (
+      post?.hasVerifyIframe ||
       POST_CAPTCHA_OR_2FA_RE.test(postText) ||
       (/扫码登录/i.test(postText) && !stillHasPwdInput) ||
       /captcha|verify|punish/i.test(postUrl)

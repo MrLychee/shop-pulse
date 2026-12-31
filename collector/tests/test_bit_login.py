@@ -403,3 +403,71 @@ def test_open_bit_profile_recovers_orphaned_cdp_port_from_devtools_file(tmp_path
     finally:
         cdp_srv.shutdown()
         bit_srv.shutdown()
+
+
+def test_tiled_window_negative_y_email_tab_falls_back_to_dom_click_and_focus():
+    """On tiled small windows where Douyin's email tab and email input sit at negative y,
+    attemptPasswordLogin must fall back to DOM click/focus instead of clicking off-screen."""
+    script = f"""
+import {{ attemptPasswordLogin }} from {json.dumps(str(BIT_LOGIN_MJS))};
+const events = [];
+let onEmailTab = false;
+const inputDriver = {{
+  async clickRect(rect) {{ events.push({{ op: 'click', x: rect.x, y: rect.y }}); }},
+  async typeChar(ch) {{ events.push({{ op: 'char', ch }}); }},
+  async pressBackspace() {{ events.push({{ op: 'bs' }}); }},
+}};
+const evalFn = async (fn, ...args) => {{
+  const src = String(fn);
+  if (src.includes('hasPwdInput') && !src.includes('location.href')) {{
+    return {{ text: '手机登录\\n邮箱登录\\n发送验证码\\n登录', hasPwdInput: false }};
+  }}
+  if (src.includes('.account-center-switch-button') && src.includes('scrollIntoView')) {{
+    return {{ x: 359, y: -72, width: 45, height: 22, vw: 688, vh: 350 }};
+  }}
+  if (src.includes('.account-center-switch-button') && src.includes('tab.click()')) {{
+    onEmailTab = true;
+    events.push({{ op: 'domTabClick' }});
+    return true;
+  }}
+  if (src.includes('userRect') && src.includes('passRect')) {{
+    if (!onEmailTab) return {{ found: false }};
+    return {{
+      found: true,
+      userRect: {{ x: 221, y: -28, width: 246, height: 29, vw: 688, vh: 350, valLen: 0 }},
+      passRect: {{ x: 221, y: 11, width: 246, height: 29, vw: 688, vh: 350, valLen: 0 }},
+    }};
+  }}
+  if (src.includes('el.focus()') && src.includes('el.click()') && !src.includes('HTMLInputElement')) {{
+    events.push({{ op: 'domFocus', selectors: args[0] }});
+    return true;
+  }}
+  if (src.includes('!el.checked') && src.includes('getBoundingClientRect')) {{
+    return null;
+  }}
+  if (src.includes('submitTexts') && src.includes('scrollIntoView')) {{
+    return {{ x: 221, y: 58, width: 246, height: 28, vw: 688, vh: 350 }};
+  }}
+  if (src.includes('location.href') && src.includes('hasPwdInput')) {{
+    return {{ url: 'https://fxg.jinritemai.com/ffa/mshop/homepage/index', text: '抖店工作台', hasPwdInput: false }};
+  }}
+  return null;
+}};
+const res = await attemptPasswordLogin(
+  evalFn,
+  'douyin',
+  {{ account: 'demo@example.com', password: 'pw' }},
+  {{ inputDriver, humanTiming: false, initialWaitMs: 5, postSubmitIntervalMs: 5, postSubmitTimeoutMs: 100 }}
+);
+console.log(JSON.stringify({{ ...res, events }}));
+"""
+    res = _run_node_attempt(script)
+    assert res["status"] == "ok", res
+    assert any(e["op"] == "domTabClick" for e in res["events"])
+    assert any(e["op"] == "domFocus" for e in res["events"])
+    # Negative-Y elements must NEVER be sent to CDP clickRect
+    clicks = [e for e in res["events"] if e["op"] == "click"]
+    assert all(c["y"] > 0 for c in clicks), clicks
+    assert [(c["x"], c["y"]) for c in clicks] == [(221, 11), (221, 58)]
+    typed = "".join(e["ch"] for e in res["events"] if e["op"] == "char")
+    assert typed == "demo@example.com" + "pw"
